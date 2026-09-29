@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Регистрация отпечатка</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<nav>
+  <a class="nav-logo" href="index.html">
+    <img src="images/IubipLOGO.png" alt="Логотип" onerror="this.style.display='none'">
+    Пропускная система
+  </a>
+  <div class="nav-links">
+    <a href="index.html">Архив</a>
+    <a href="users.html">Пользователи</a>
+    <a href="register.html" class="active">Регистрация отпечатка</a>
+  </div>
+  <span id="nav-user"></span>
+  <button class="btn-login" type="button">Вход</button>
+</nav>
+
+<div class="page-enroll">
+  <div class="page-title">Регистрация отпечатка</div>
+  <p class="page-sub">Только администратор или оператор. Данные → 3 скана одного пальца → подтверждение.</p>
+
+  <div class="card enroll-card" id="gate-card" hidden>
+    <p>Войдите как администратор или оператор, чтобы регистрировать пользователей.</p>
+    <a class="btn btn-primary" href="login.html?next=register.html">Вход</a>
+  </div>
+
+  <div class="card enroll-card" id="enroll-card">
+    <div class="steps">
+      <div class="step" id="st-data"><span>1</span> Данные</div>
+      <div class="step" id="st-s1"><span>2</span> Сканы</div>
+      <div class="step" id="st-ok"><span>3</span> Регистрация</div>
+    </div>
+
+    <div class="form-group">
+      <label>ФИО *</label>
+      <input type="text" id="reg-name" placeholder="Иванов Иван Иванович">
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Роль</label>
+        <select id="reg-role"></select>
+      </div>
+      <div class="form-group">
+        <label>Подразделение</label>
+        <input type="text" id="reg-dept" placeholder="Факультет / кафедра">
+      </div>
+    </div>
+    <div class="form-row">
+      <div class="form-group">
+        <label>Email</label>
+        <input type="email" id="reg-email">
+      </div>
+      <div class="form-group">
+        <label>Телефон</label>
+        <input type="text" id="reg-phone">
+      </div>
+    </div>
+    <div id="priv-fields" hidden>
+      <p class="hint" id="priv-hint">Для оператора создаётся вход в панель. Пустой пароль → временный.</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Логин панели *</label>
+          <input type="text" id="reg-username" autocomplete="off">
+        </div>
+        <div class="form-group">
+          <label id="reg-pass-label">Пароль</label>
+          <input type="password" id="reg-password" autocomplete="new-password">
+        </div>
+      </div>
+    </div>
+
+    <div class="scan-progress">
+      <div class="scan-label">Сканы одного пальца: <strong id="scan-count">0</strong> / <strong id="scan-need">3</strong></div>
+      <div class="scan-previews" id="scan-previews"></div>
+      <button class="btn btn-primary btn-block" type="button" id="btn-scan">Сканировать палец</button>
+    </div>
+
+    <div class="result" id="res-enroll"></div>
+    <button class="btn btn-register btn-block" type="button" id="btn-confirm" disabled>
+      Подтвердить и зарегистрировать
+    </button>
+    <button class="btn btn-ghost btn-block" type="button" id="btn-reset">Сбросить</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Проверка доступа</div>
+    <p class="hint">Сравнение отпечатка с базой. Не требует входа администратора.</p>
+    <div class="scan-preview" id="prev-auth">Нет скана</div>
+    <button class="btn btn-auth btn-block" type="button" id="btn-auth">Сканировать и проверить</button>
+    <div class="result" id="res-auth"></div>
+  </div>
+
+  <div class="card log-wrap">
+    <div class="card-title">Последние события</div>
+    <div class="log-list" id="log-list">
+      <div class="log-empty">Здесь появятся результаты регистрации и проверок</div>
+    </div>
+  </div>
+</div>
+
+<script src="js/app.js"></script>
+<script>
+let sessionId = null, lastCap = null, verified = false, samplesDone = 0, samplesNeed = 3;
+const logItems = [];
+
+function show(id, type, text) {
+  const el = document.getElementById(id);
+  el.className = "result " + type;
+  el.textContent = text;
+}
+function addLog(text, ok) {
+  logItems.unshift({ text, ok, time: new Date().toLocaleTimeString("ru-RU") });
+  document.getElementById("log-list").innerHTML = logItems.slice(0, 12).map(i =>
+    `<div class="log-item"><span>${i.ok ? "OK" : "ERR"}</span><span class="log-name">${esc(i.text)}</span><span class="log-time">${i.time}</span></div>`
+  ).join("");
+}
+function setStep(n) {
+  ["st-data","st-s1","st-ok"].forEach((id, i) => {
+    document.getElementById(id).classList.toggle("done", i < n);
+    document.getElementById(id).classList.toggle("current", i === n);
+  });
+}
+function updateConfirm() {
+  const name = document.getElementById("reg-name").value.trim();
+  document.getElementById("btn-confirm").disabled = !(verified && sessionId && name);
+}
+function updateScanCount() {
+  document.getElementById("scan-count").textContent = samplesDone;
+  document.getElementById("scan-need").textContent = samplesNeed;
+  document.getElementById("btn-scan").disabled = verified;
+  document.getElementById("btn-scan").textContent = verified
+    ? "Сканы готовы"
+    : (samplesDone === 0 ? "Сканировать палец" : `Скан ${samplesDone + 1} / ${samplesNeed}`);
+}
+
+document.getElementById("reg-name").addEventListener("input", updateConfirm);
+document.getElementById("reg-role").addEventListener("change", () => {
+  const r = document.getElementById("reg-role").value;
+  const priv = (r === "admin" || r === "operator");
+  document.getElementById("priv-fields").hidden = !priv;
+  const passLabel = document.getElementById("reg-pass-label");
+  const hint = document.getElementById("priv-hint");
+  if (r === "admin") {
+    passLabel.textContent = "Пароль * (обязательно)";
+    hint.textContent = "Второй администратор: логин и пароль обязательны. В системе максимум 2 админа.";
+  } else if (r === "operator") {
+    passLabel.textContent = "Пароль (необязательно)";
+    hint.textContent = "Для оператора создаётся вход в панель. Пустой пароль → временный.";
+  }
+});
+
+async function loadRoles() {
+  const { data } = await api("/roles");
+  const sel = document.getElementById("reg-role");
+  sel.innerHTML = (Array.isArray(data) ? data : []).map(r =>
+    `<option value="${esc(r.value)}">${esc(r.label)}</option>`).join("");
+  sel.dispatchEvent(new Event("change"));
+}
+
+async function scan(purpose, reuse) {
+  const body = { purpose };
+  if (reuse) body.reuse_capture_id = reuse;
+  const { ok, data } = await api("/scanner/capture", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  if (!ok) throw new Error(data.error || "Сканер недоступен");
+  return data;
+}
+
+function addPreview(src) {
+  const box = document.getElementById("scan-previews");
+  const img = document.createElement("img");
+  img.src = src;
+  img.alt = "scan";
+  box.appendChild(img);
+}
+
+document.getElementById("btn-scan").onclick = async () => {
+  if (!document.getElementById("reg-name").value.trim()) {
+    show("res-enroll", "error", "Сначала укажите ФИО");
+    return;
+  }
+  show("res-enroll", "loading", "Приложите палец к сканеру…");
+  try {
+    const d = await scan("enroll", lastCap);
+    lastCap = d.capture_id;
+    addPreview(d.preview);
+    const fd = new FormData();
+    fd.append("capture_id", d.capture_id);
+    if (!sessionId) {
+      const r = await api("/fingerprint/enroll/start", { method: "POST", body: fd });
+      if (!r.ok) throw new Error(r.data.error || "Ошибка первого скана");
+      sessionId = r.data.session_id;
+      samplesDone = r.data.samples_done || 1;
+      samplesNeed = r.data.samples_needed || 3;
+      verified = false;
+      setStep(1);
+      show("res-enroll", "success", r.data.message);
+      addLog(r.data.message, true);
+    } else {
+      fd.append("session_id", sessionId);
+      const r = await api("/fingerprint/enroll/verify", { method: "POST", body: fd });
+      if (!r.ok) throw new Error(r.data.error || "Не совпало");
+      samplesDone = r.data.samples_done || samplesDone + 1;
+      samplesNeed = r.data.samples_needed || samplesNeed;
+      verified = !!r.data.complete;
+      show("res-enroll", "success", r.data.message + (r.data.similarity != null ? ` (сходство ${r.data.similarity})` : ""));
+      addLog(r.data.message, true);
+      if (verified) setStep(2);
+    }
+    updateScanCount();
+    updateConfirm();
+  } catch (e) {
+    show("res-enroll", "error", e.message);
+    addLog(e.message, false);
+  }
+};
+
+document.getElementById("btn-confirm").onclick = async () => {
+  const name = document.getElementById("reg-name").value.trim();
+  if (!verified || !sessionId || !name) return;
+  const role = document.getElementById("reg-role").value;
+  if (role === "admin") {
+    const pwd = document.getElementById("reg-password").value;
+    const un = document.getElementById("reg-username").value.trim();
+    if (!un) { show("res-enroll", "error", "Для администратора укажите логин"); return; }
+    if (!pwd || pwd.length < 8) { show("res-enroll", "error", "Для администратора пароль не короче 8 символов"); return; }
+  }
+  const fd = new FormData();
+  fd.append("session_id", sessionId);
+  fd.append("name", name);
+  fd.append("role", role);
+  fd.append("department", document.getElementById("reg-dept").value);
+  fd.append("email", document.getElementById("reg-email").value);
+  fd.append("phone", document.getElementById("reg-phone").value);
+  fd.append("username", document.getElementById("reg-username").value);
+  fd.append("password", document.getElementById("reg-password").value);
+  show("res-enroll", "loading", "Сохранение…");
+  const r = await api("/fingerprint/enroll/confirm", { method: "POST", body: fd });
+  if (!r.ok) {
+    show("res-enroll", "error", r.data.error || "Ошибка");
+    addLog(r.data.error || "Ошибка", false);
+    return;
+  }
+  setStep(3);
+  let msg = r.data.message || ("Зарегистрирован: " + r.data.name);
+  if (r.data.temp_password) msg += " Временный пароль: " + r.data.temp_password;
+  show("res-enroll", "success", msg);
+  addLog("Зарегистрирован: " + r.data.name, true);
+  document.getElementById("btn-confirm").disabled = true;
+  await loadRoles();
+};
+
+document.getElementById("btn-reset").onclick = async () => {
+  if (sessionId) {
+    await api("/fingerprint/enroll/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId })
+    });
+  }
+  sessionId = lastCap = null; verified = false; samplesDone = 0;
+  document.getElementById("scan-previews").innerHTML = "";
+  updateScanCount();
+  document.getElementById("btn-confirm").disabled = true;
+  setStep(0);
+  show("res-enroll", "info", "Форма сброшена");
+};
+
+document.getElementById("btn-auth").onclick = async () => {
+  show("res-auth", "loading", "Приложите палец…");
+  try {
+    const d = await scan("auth");
+    document.getElementById("prev-auth").innerHTML = `<img src="${d.preview}" alt="auth">`;
+    const fd = new FormData();
+    fd.append("capture_id", d.capture_id);
+    const r = await api("/fingerprint/authenticate", { method: "POST", body: fd });
+    if (r.ok && r.data.access) {
+      show("res-auth", "success", `Доступ разрешён — ${r.data.name} (${ROLE_LABEL[r.data.role] || r.data.role}), сходство ${r.data.similarity}`);
+      addLog("Доступ: " + r.data.name, true);
+    } else {
+      const err = r.data.error || `Доступ запрещён (сходство ${r.data.similarity ?? 0})`;
+      show("res-auth", "error", err);
+      addLog(err, false);
+    }
+  } catch (e) {
+    show("res-auth", "error", e.message);
+  }
+};
+
+(async () => {
+  const u = await requireStaff(false);
+  await setupNav("register.html");
+  if (!u) {
+    document.getElementById("enroll-card").hidden = true;
+    document.getElementById("gate-card").hidden = false;
+    return;
+  }
+  await loadRoles();
+  updateScanCount();
+  setStep(0);
+})();
+</script>
+</body>
+</html>

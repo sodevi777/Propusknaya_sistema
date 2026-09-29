@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Пропускная система — Архив</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<nav>
+  <a class="nav-logo" href="index.html">
+    <img src="images/IubipLOGO.png" alt="Логотип" onerror="this.style.display='none'">
+    Пропускная система
+  </a>
+  <div class="nav-links">
+    <a href="index.html" class="active">Архив</a>
+    <a href="users.html">Пользователи</a>
+    <a href="register.html">Регистрация отпечатка</a>
+  </div>
+  <span id="nav-user"></span>
+  <button class="btn-login" type="button">Вход</button>
+</nav>
+
+<div class="page">
+  <aside class="sidebar">
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-num" id="stat-total">—</div>
+        <div class="stat-label">Всего</div>
+      </div>
+      <div class="stat granted">
+        <div class="stat-num" id="stat-granted">—</div>
+        <div class="stat-label">Пропуск</div>
+      </div>
+      <div class="stat denied">
+        <div class="stat-num" id="stat-denied">—</div>
+        <div class="stat-label">Отказ</div>
+      </div>
+    </div>
+    <div class="hint" id="stat-learned" title="Шаблоны, которые база добавила сама при успешных проходах"></div>
+
+    <div class="card">
+      <div class="search-wrap">
+        <span class="search-icon">
+          <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
+          </svg>
+        </span>
+        <input type="text" id="search-input" placeholder="Поиск по ФИО...">
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="date-range">
+        <label>Период</label>
+        <div class="date-inputs">
+          <input type="datetime-local" id="date-from">
+          <input type="datetime-local" id="date-to">
+        </div>
+        <button class="btn-filter" type="button" onclick="loadLogs()">Применить</button>
+      </div>
+    </div>
+
+    <div class="card user-card" id="user-card">
+      <div class="user-card-header">
+        <div class="user-avatar" id="user-avatar"></div>
+        <div>
+          <div class="user-name" id="user-name">—</div>
+          <span class="user-role" id="user-role">—</span>
+        </div>
+      </div>
+      <div class="user-details">
+        <div class="user-detail"><span class="user-detail-label">Подр.</span><span class="user-detail-value" id="user-dept">—</span></div>
+        <div class="user-detail"><span class="user-detail-label">Почта</span><span class="user-detail-value" id="user-email">—</span></div>
+        <div class="user-detail"><span class="user-detail-label">Тел.</span><span class="user-detail-value" id="user-phone">—</span></div>
+        <div class="user-detail"><span class="user-detail-label">Адрес</span><span class="user-detail-value" id="user-addr">—</span></div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="table-header">
+      <div class="table-title">Журнал доступа</div>
+      <div class="table-count" id="log-count">Загрузка...</div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ФИО</th>
+            <th>Подразделение</th>
+            <th>Тип активации</th>
+            <th>Время</th>
+            <th>Дата</th>
+            <th>Детали</th>
+          </tr>
+        </thead>
+        <tbody id="log-tbody">
+          <tr><td colspan="6" class="loading">Загрузка данных...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+</div>
+
+<script src="js/app.js"></script>
+<script>
+function fmtTime(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+function fmtDate(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleDateString("ru-RU");
+}
+
+async function loadStats() {
+  try {
+    const r = await fetch(API + "/stats");
+    const d = await r.json();
+    document.getElementById("stat-total").textContent = d.total_users ?? "—";
+    document.getElementById("stat-granted").textContent = d.granted ?? "—";
+    document.getElementById("stat-denied").textContent = d.denied ?? "—";
+    document.getElementById("stat-learned").textContent = d.self_learn
+      ? `Самообучение: вкл · выучено шаблонов: ${d.learned ?? 0}`
+      : "Самообучение: выкл";
+  } catch {}
+}
+
+async function loadLogs() {
+  const search = document.getElementById("search-input").value.trim();
+  const from = document.getElementById("date-from").value;
+  const to = document.getElementById("date-to").value;
+  const params = new URLSearchParams();
+  if (search) params.append("search", search);
+  if (from) params.append("from", from);
+  if (to) params.append("to", to);
+  const tbody = document.getElementById("log-tbody");
+  tbody.innerHTML = `<tr><td colspan="6" class="loading">Загрузка...</td></tr>`;
+  try {
+    const r = await fetch(API + "/logs?" + params);
+    const rows = await r.json();
+    document.getElementById("log-count").textContent = `Записей: ${rows.length}`;
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Записи не найдены</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map(row => {
+      const isGranted = row.activation_type === "ACCESS_GRANTED";
+      const badge = isGranted
+        ? `<span class="badge granted">Пропуск</span>`
+        : `<span class="badge denied">Отказ</span>`;
+      return `<tr onclick="selectRow(this, ${row.user_id || "null"})">
+        <td>${row.fio ? esc(row.fio) : "<em style='color:#aaa'>Неизвестен</em>"}</td>
+        <td>${esc(row.department || "—")}</td>
+        <td>${badge}</td>
+        <td class="td-time">${fmtTime(row.activation_time)}</td>
+        <td class="td-time">${fmtDate(row.activation_time)}</td>
+        <td>${esc(row.details || "—")}</td>
+      </tr>`;
+    }).join("");
+  } catch {
+    tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Ошибка подключения к серверу</td></tr>`;
+  }
+}
+
+async function selectRow(tr, userId) {
+  document.querySelectorAll("tbody tr").forEach(r => r.classList.remove("selected"));
+  tr.classList.add("selected");
+  if (!userId) return;
+  try {
+    const r = await fetch(API + "/users/" + userId);
+    const u = await r.json();
+    document.getElementById("user-card").classList.add("visible");
+    document.getElementById("user-name").textContent = u.name || "—";
+    document.getElementById("user-role").textContent = ROLE_LABEL[u.role] || u.role || "—";
+    document.getElementById("user-dept").textContent = u.department || "—";
+    document.getElementById("user-email").textContent = u.email || "—";
+    document.getElementById("user-phone").textContent = u.phone || "—";
+    document.getElementById("user-addr").textContent = u.address || "—";
+  } catch {}
+}
+
+let searchTimer;
+document.getElementById("search-input").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadLogs, 350);
+});
+
+setupNav("index.html");
+loadStats();
+loadLogs();
+</script>
+</body>
+</html>

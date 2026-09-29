@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Вход — Пропускная система</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<nav>
+  <a class="nav-logo" href="index.html">
+    <img src="images/IubipLOGO.png" alt="Логотип" onerror="this.style.display='none'">
+    Пропускная система
+  </a>
+  <div class="nav-links">
+    <a href="index.html">Архив</a>
+  </div>
+  <span id="nav-user"></span>
+  <button class="btn-login" type="button">Вход</button>
+</nav>
+
+<div class="auth-wrap">
+  <div class="card auth-card">
+    <h1 class="auth-title" id="auth-title">Вход в панель</h1>
+    <p class="page-sub" id="auth-sub">Доступ только для администратора и оператора проходной.</p>
+
+    <form id="login-form">
+      <div class="form-group">
+        <label>Логин</label>
+        <input type="text" id="username" autocomplete="username" required>
+      </div>
+      <div class="form-group">
+        <label>Пароль</label>
+        <input type="password" id="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">Войти</button>
+      <div class="result" id="login-res"></div>
+    </form>
+
+    <form id="change-form" hidden>
+      <p class="hint">Сейчас действует временный пароль. Задайте свой, не короче 8 символов.</p>
+      <div class="form-group">
+        <label>Текущий пароль</label>
+        <input type="password" id="old-pass" autocomplete="current-password" required>
+      </div>
+      <div class="form-group">
+        <label>Новый пароль</label>
+        <input type="password" id="new-pass" autocomplete="new-password" minlength="8" required>
+      </div>
+      <div class="form-group">
+        <label>Повтор нового пароля</label>
+        <input type="password" id="new-pass2" autocomplete="new-password" minlength="8" required>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">Сохранить пароль</button>
+      <div class="result" id="change-res"></div>
+    </form>
+  </div>
+</div>
+
+<script src="js/app.js"></script>
+<script>
+function show(id, type, text) {
+  const el = document.getElementById(id);
+  el.className = "result " + type;
+  el.textContent = text;
+}
+
+async function boot() {
+  await setupNav("");
+  const params = new URLSearchParams(location.search);
+  const me = await currentUser();
+  if (me && (me.must_change_password || params.get("change") === "1")) {
+    document.getElementById("login-form").hidden = true;
+    document.getElementById("change-form").hidden = false;
+    document.getElementById("auth-title").textContent = "Смена пароля";
+    document.getElementById("auth-sub").textContent = "Временный пароль нужно заменить до работы в панели.";
+  }
+}
+
+document.getElementById("login-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  show("login-res", "loading", "Проверка…");
+  const { ok, data } = await api("/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: document.getElementById("username").value.trim(),
+      password: document.getElementById("password").value
+    })
+  });
+  if (!ok) {
+    show("login-res", "error", data.error || "Ошибка входа");
+    return;
+  }
+  if (data.user.must_change_password) {
+    document.getElementById("login-form").hidden = true;
+    document.getElementById("change-form").hidden = false;
+    document.getElementById("old-pass").value = document.getElementById("password").value;
+    document.getElementById("auth-title").textContent = "Смена пароля";
+    show("change-res", "info", "Задайте свой пароль.");
+    return;
+  }
+  const next = new URLSearchParams(location.search).get("next") || "register.html";
+  location.href = next;
+});
+
+document.getElementById("change-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const a = document.getElementById("new-pass").value;
+  const b = document.getElementById("new-pass2").value;
+  if (a !== b) { show("change-res", "error", "Пароли не совпадают"); return; }
+  const { ok, data } = await api("/auth/change-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      old_password: document.getElementById("old-pass").value,
+      new_password: a
+    })
+  });
+  if (!ok) { show("change-res", "error", data.error || "Не удалось сменить пароль"); return; }
+  location.href = "register.html";
+});
+
+boot();
+</script>
+</body>
+</html>

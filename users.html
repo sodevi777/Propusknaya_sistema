@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Пользователи</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<nav>
+  <a class="nav-logo" href="index.html">
+    <img src="images/IubipLOGO.png" alt="Логотип" onerror="this.style.display='none'">
+    Пропускная система
+  </a>
+  <div class="nav-links">
+    <a href="index.html">Архив</a>
+    <a href="users.html" class="active">Пользователи</a>
+    <a href="register.html">Регистрация отпечатка</a>
+  </div>
+  <span id="nav-user"></span>
+  <button class="btn-login" type="button">Вход</button>
+</nav>
+
+<div class="page2">
+  <div class="page-header">
+    <div class="page-title">Пользователи</div>
+    <a class="btn btn-primary" href="register.html">Регистрация отпечатка</a>
+  </div>
+  <p class="page-sub">Новые пользователи создаются только вместе с отпечатком. Здесь — просмотр, правка анкеты и замена скана.</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>ФИО</th>
+          <th>Подразделение</th>
+          <th>Роль</th>
+          <th>Отпечаток</th>
+          <th>Email</th>
+          <th>Телефон</th>
+          <th>Действия</th>
+        </tr>
+      </thead>
+      <tbody id="users-tbody">
+        <tr><td colspan="8" class="td-empty">Загрузка…</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="modal-overlay" id="modal">
+  <div class="modal">
+    <div class="modal-title">Редактировать пользователя</div>
+    <input type="hidden" id="edit-id">
+    <div class="form-group"><label>ФИО</label><input type="text" id="edit-name"></div>
+    <div class="form-group"><label>Роль</label><select id="edit-role"></select></div>
+    <div class="form-group"><label>Подразделение</label><input type="text" id="edit-dept"></div>
+    <div class="form-group"><label>Email</label><input type="email" id="edit-email"></div>
+    <div class="form-group"><label>Телефон</label><input type="text" id="edit-phone"></div>
+    <div class="form-group"><label>Адрес</label><input type="text" id="edit-addr"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" type="button" onclick="closeModal()">Отмена</button>
+      <button class="btn btn-primary" type="button" onclick="saveUser()">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="modal-fp">
+  <div class="modal">
+    <div class="modal-title">Заменить отпечаток</div>
+    <p class="hint" id="fp-user-name">—</p>
+    <input type="hidden" id="fp-uid">
+    <div class="scan-preview" id="fp-prev">Нет скана</div>
+    <p class="enroll-status" id="fp-status"></p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" type="button" onclick="closeFpModal()">Закрыть</button>
+      <button class="btn btn-primary" type="button" id="fp-btn">Сканировать</button>
+    </div>
+  </div>
+</div>
+
+<script src="js/app.js"></script>
+<script>
+const roleClass = { student: "role-student", teacher: "role-teacher", staff: "role-staff", operator: "role-staff", admin: "role-admin" };
+let fpSession = null, fpCap1 = null;
+
+async function loadUsers() {
+  const tbody = document.getElementById("users-tbody");
+  const { ok, data } = await api("/users");
+  if (!ok) {
+    tbody.innerHTML = `<tr><td colspan="8" class="td-empty">${esc(data.error || "Нет доступа")}</td></tr>`;
+    return;
+  }
+  if (!data.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="td-empty">Пользователи не найдены</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = data.map(u => `
+    <tr>
+      <td class="td-time">${u.id}</td>
+      <td><strong>${esc(u.name)}</strong>${u.username ? `<div class="hint">${esc(u.username)}</div>` : ""}</td>
+      <td>${esc(u.department || "—")}</td>
+      <td><span class="role-badge ${roleClass[u.role]||"role-student"}">${esc(ROLE_LABEL[u.role]||u.role)}</span></td>
+      <td><span class="fp-badge ${u.fp_count > 0 ? "has" : ""}">${u.fp_count > 0 ? "есть" : "нет"}</span>${u.learned_count > 0 ? `<div class="hint" title="Шаблоны, которые база добавила сама при проходах">обучено: ${u.learned_count}</div>` : ""}</td>
+      <td>${esc(u.email || "—")}</td>
+      <td>${esc(u.phone || "—")}</td>
+      <td>
+        <div class="actions">
+          <button class="btn btn-ghost btn-sm" type="button" data-edit="${u.id}">Изменить</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-fp="${u.id}" data-name="${esc(u.name)}">Отпечаток</button>
+          ${u.learned_count > 0 ? `<button class="btn btn-ghost btn-sm" type="button" data-unlearn="${u.id}" data-name="${esc(u.name)}">Сбросить обучение</button>` : ""}
+          <button class="btn btn-danger btn-sm" type="button" data-del="${u.id}" data-name="${esc(u.name)}">Удалить</button>
+        </div>
+      </td>
+    </tr>`).join("");
+}
+
+document.getElementById("users-tbody").addEventListener("click", e => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  if (btn.dataset.edit) openEdit(+btn.dataset.edit);
+  if (btn.dataset.fp) openFp(+btn.dataset.fp, btn.dataset.name);
+  if (btn.dataset.del) deleteUser(+btn.dataset.del, btn.dataset.name);
+  if (btn.dataset.unlearn) resetLearned(+btn.dataset.unlearn, btn.dataset.name);
+});
+
+async function resetLearned(id, name) {
+  if (!confirm(`Сбросить выученные шаблоны «${name}»? Шаблоны регистрации останутся.`)) return;
+  const { ok, data } = await api(`/users/${id}/learned`, { method: "DELETE" });
+  if (!ok) { alert(data.error || "Ошибка"); return; }
+  loadUsers();
+}
+
+async function fillRoles(selected) {
+  const { data } = await api("/roles");
+  const sel = document.getElementById("edit-role");
+  const list = Array.isArray(data) ? data : [];
+  if (selected && !list.some(r => r.value === selected)) {
+    list.push({ value: selected, label: ROLE_LABEL[selected] || selected });
+  }
+  sel.innerHTML = list.map(r => `<option value="${esc(r.value)}">${esc(r.label)}</option>`).join("");
+  if (selected) sel.value = selected;
+}
+
+async function openEdit(id) {
+  const { data: u } = await api("/users/" + id);
+  document.getElementById("edit-id").value = u.id;
+  document.getElementById("edit-name").value = u.name || "";
+  document.getElementById("edit-dept").value = u.department || "";
+  document.getElementById("edit-email").value = u.email || "";
+  document.getElementById("edit-phone").value = u.phone || "";
+  document.getElementById("edit-addr").value = u.address || "";
+  await fillRoles(u.role);
+  document.getElementById("modal").classList.add("open");
+}
+function closeModal() { document.getElementById("modal").classList.remove("open"); }
+
+async function saveUser() {
+  const id = document.getElementById("edit-id").value;
+  const body = {
+    name: document.getElementById("edit-name").value,
+    role: document.getElementById("edit-role").value,
+    department: document.getElementById("edit-dept").value,
+    email: document.getElementById("edit-email").value,
+    phone: document.getElementById("edit-phone").value,
+    address: document.getElementById("edit-addr").value,
+  };
+  if (!body.name.trim()) { alert("ФИО обязательно"); return; }
+  const { ok, data } = await api("/users/" + id, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  if (!ok) { alert(data.error || "Ошибка"); return; }
+  closeModal();
+  loadUsers();
+}
+
+async function deleteUser(id, name) {
+  if (!confirm(`Удалить «${name}» и отпечатки?`)) return;
+  const { ok, data } = await api("/users/" + id, { method: "DELETE" });
+  if (!ok) { alert(data.error || "Ошибка"); return; }
+  loadUsers();
+}
+
+function openFp(uid, name) {
+  document.getElementById("fp-uid").value = uid;
+  document.getElementById("fp-user-name").textContent = name;
+  fpSession = null; fpCap1 = null;
+  document.getElementById("fp-status").textContent = "Сначала первый скан, затем повторный.";
+  document.getElementById("fp-prev").textContent = "Нет скана";
+  document.getElementById("fp-btn").textContent = "Первый скан";
+  document.getElementById("fp-btn").onclick = startFp;
+  document.getElementById("modal-fp").classList.add("open");
+}
+function closeFpModal() { document.getElementById("modal-fp").classList.remove("open"); }
+
+async function startFp() {
+  const uid = document.getElementById("fp-uid").value;
+  document.getElementById("fp-status").textContent = "Приложите палец…";
+  const { ok, data } = await api("/scanner/capture", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ purpose: "enroll" })
+  });
+  if (!ok) { document.getElementById("fp-status").textContent = data.error; return; }
+  fpCap1 = data.capture_id;
+  document.getElementById("fp-prev").innerHTML = `<img src="${data.preview}" alt="">`;
+  const fd = new FormData();
+  fd.append("capture_id", fpCap1);
+  const r = await api(`/users/${uid}/fingerprint`, { method: "POST", body: fd });
+  if (r.ok && r.data.status === "awaiting_confirmation") {
+    fpSession = r.data.session_id;
+    document.getElementById("fp-status").textContent = "Первый скан принят. Повторите.";
+    document.getElementById("fp-btn").textContent = "Повторный скан";
+    document.getElementById("fp-btn").onclick = confirmFp;
+  } else {
+    document.getElementById("fp-status").textContent = r.data.error || "Готово";
+  }
+}
+
+async function confirmFp() {
+  const uid = document.getElementById("fp-uid").value;
+  document.getElementById("fp-status").textContent = "Повторный скан…";
+  const { ok, data } = await api("/scanner/capture", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ purpose: "enroll", reuse_capture_id: fpCap1 })
+  });
+  if (!ok) { document.getElementById("fp-status").textContent = data.error; return; }
+  document.getElementById("fp-prev").innerHTML = `<img src="${data.preview}" alt="">`;
+  const fd = new FormData();
+  fd.append("capture_id", data.capture_id);
+  fd.append("session_id", fpSession);
+  const r = await api(`/users/${uid}/fingerprint`, { method: "POST", body: fd });
+  if (r.ok) {
+    document.getElementById("fp-status").textContent = "Отпечаток сохранён";
+    setTimeout(() => { closeFpModal(); loadUsers(); }, 700);
+  } else {
+    document.getElementById("fp-status").textContent = r.data.error || "Ошибка";
+  }
+}
+
+document.getElementById("modal").addEventListener("click", e => { if (e.target === e.currentTarget) closeModal(); });
+document.getElementById("modal-fp").addEventListener("click", e => { if (e.target === e.currentTarget) closeFpModal(); });
+
+(async () => {
+  const u = await requireStaff(true);
+  await setupNav("users.html");
+  if (u) loadUsers();
+})();
+</script>
+</body>
+</html>

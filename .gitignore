@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.fp_secret.key
+.fp_flask_secret
+.fp_api_key
+fingerprints.db
+backups/*.db
+uploads/*
+!uploads/.gitkeep
+*.bmp
+test.bmp
+.DS_Store
+
+# Проприетарные DLL сканера (кладутся вручную в sdk\)
+sdk/*.dll
