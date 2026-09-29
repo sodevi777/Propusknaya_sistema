@@ -580,6 +580,9 @@ def api_scanner_capture():
         err = require_privileged()
         if err:
             return err
+    if AUTOSCAN.running:
+        return jsonify({"error": "Сканер работает в автономном режиме. "
+                                 "Остановите его, чтобы сканировать вручную."}), 409
     reuse = data.get("reuse_capture_id")
     try:
         img, seed, source = web_scan_image(reuse)
@@ -1211,7 +1214,11 @@ def api_authenticate():
             "error": f"Ошибка обработки отпечатка: {e}",
             "similarity": 0,
         }), 400
+    return jsonify(authenticate_features(fp))
 
+
+def authenticate_features(fp: dict) -> dict:
+    """Проверка доступа + журнал + самообучение. Общая для API и автономного сканера."""
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT id, user_id, feature_vector FROM fingerprints")
     gallery = []
@@ -1277,7 +1284,168 @@ def api_authenticate():
     if learn_info and learn_info["added"]:
         audit("fp_learn", target_id=uid,
               details=f"+{learn_info['added']} шаблон(ов), вытеснено {learn_info['evicted']}")
-    return jsonify(result)
+    return result
+
+
+class AutoScanner:
+    """Автономный режим: сканер постоянно ждёт палец → проверка → снова ждёт.
+
+    Работает фоновым потоком внутри сервера (как `agent_stfe200.py watch`).
+    Пока он запущен, сканер занят — захват со страницы регистрации недоступен.
+    Если режим был включён, после перезапуска сервера он включается снова.
+    """
+
+    FLAG = BASE_DIR / ".fp_autoscan"          # «был включён» — для автозапуска
+    WAIT_SEC = 5.0                            # ожидание пальца за один цикл
+    AFTER_SCAN_SEC = 1.5                      # пауза, чтобы человек убрал палец
+    REOPEN_SEC = 5.0                          # повтор открытия при ошибке сканера
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._reset_state()
+
+    def _reset_state(self):
+        self.started_at = None
+        self.started_by = None
+        self.device = "не открыт"
+        self.error = None
+        self.granted = 0
+        self.denied = 0
+        self.events: list[dict] = []
+
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def start(self, actor: str = "system") -> None:
+        with self._lock:
+            if self.running:
+                return
+            if os.environ.get("FP_MODE", "libzkfp").lower() == "mock":
+                raise RuntimeError("Автономный режим работает только с USB-сканером (FP_MODE=mock)")
+            self._reset_state()
+            self.started_at = datetime.now().isoformat(timespec="seconds")
+            self.started_by = actor
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="autoscan", daemon=True)
+            self._thread.start()
+            self.FLAG.write_text(actor, encoding="utf-8")
+        audit("autoscan_start", actor=actor)
+
+    def stop(self, actor: str = "system") -> None:
+        with self._lock:
+            self._stop.set()
+            t = self._thread
+            self.FLAG.unlink(missing_ok=True)
+        if t:
+            t.join(timeout=self.WAIT_SEC + 3)
+        audit("autoscan_stop", actor=actor)
+
+    def status(self) -> dict:
+        return {
+            "running": self.running,
+            "started_at": self.started_at,
+            "started_by": self.started_by,
+            "device": self.device,
+            "error": self.error,
+            "granted": self.granted,
+            "denied": self.denied,
+            "events": self.events[:15],
+        }
+
+    def _event(self, ok: bool, text: str, similarity=None):
+        self.events.insert(0, {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "ok": ok, "text": text, "similarity": similarity,
+        })
+        del self.events[50:]
+
+    def _run(self):
+        from scanner import get_capture
+        mode = os.environ.get("FP_MODE", "libzkfp")
+        sensor = int(os.environ.get("FP_SENSOR_INDEX", "0"))
+        while not self._stop.is_set():
+            cap = None
+            try:
+                cap = get_capture(mode, timeout_sec=self.WAIT_SEC, sensor_index=sensor)
+                cap.open()
+                self.device = "ожидает палец"
+                self.error = None
+                while not self._stop.is_set():
+                    try:
+                        img = cap.capture()
+                    except RuntimeError as e:
+                        if "Таймаут" in str(e):
+                            continue          # палец не приложили — ждём дальше
+                        raise
+                    self._handle(img)
+                    self._stop.wait(self.AFTER_SCAN_SEC)
+            except Exception as e:
+                self.device = "ошибка"
+                self.error = str(e).splitlines()[0]
+                print(f"[autoscan] {e}")
+                self._stop.wait(self.REOPEN_SEC)
+            finally:
+                if cap is not None:
+                    try:
+                        cap.close()
+                    except Exception:
+                        pass
+        self.device = "остановлен"
+
+    def _handle(self, img):
+        try:
+            fp = process_image_array(img)
+        except ValueError as e:
+            self.denied += 1
+            self._event(False, str(e))
+            return
+        r = authenticate_features(fp)
+        if r["access"]:
+            self.granted += 1
+            text = f"{r['name']} ({ROLE_LABEL_RU.get(r['role'], r['role'])})"
+            if r.get("learned"):
+                text += f" · база дообучена +{r['learned']}"
+            self._event(True, text, r["similarity"])
+        else:
+            self.denied += 1
+            self._event(False, r["error"], r["similarity"])
+
+
+ROLE_LABEL_RU = {"student": "Студент", "teacher": "Преподаватель", "staff": "Сотрудник",
+                 "operator": "Оператор", "admin": "Администратор"}
+AUTOSCAN = AutoScanner()
+
+
+@app.route("/api/autoscan/status")
+def autoscan_status():
+    err = require_privileged()
+    if err:
+        return err
+    return jsonify(AUTOSCAN.status())
+
+
+@app.route("/api/autoscan/start", methods=["POST"])
+def autoscan_start():
+    err = require_privileged()
+    if err:
+        return err
+    try:
+        AUTOSCAN.start(actor_name())
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(AUTOSCAN.status())
+
+
+@app.route("/api/autoscan/stop", methods=["POST"])
+def autoscan_stop():
+    err = require_privileged()
+    if err:
+        return err
+    AUTOSCAN.stop(actor_name())
+    return jsonify(AUTOSCAN.status())
 
 
 @app.route("/api/stats")
@@ -1358,4 +1526,10 @@ if __name__ == "__main__":
     print(f"  Первый вход: {DEFAULT_ADMIN_USER} / {DEFAULT_ADMIN_PASS}")
     print(f"  Ключ агента: файл .fp_api_key  (заголовок X-Api-Key)")
     print(f"{'='*55}\n")
+    if AutoScanner.FLAG.exists():
+        try:
+            AUTOSCAN.start(AutoScanner.FLAG.read_text(encoding="utf-8").strip() or "system")
+            print("  Автономный режим сканера: включён (восстановлен после перезапуска)\n")
+        except Exception as e:
+            print(f"  Автономный режим не запущен: {e}\n")
     app.run(debug=False, port=port, host="0.0.0.0")

@@ -30,6 +30,21 @@
     <a class="btn btn-primary" href="login.html?next=register.html">Вход</a>
   </div>
 
+  <div class="card enroll-card autoscan-card" id="autoscan-card" hidden>
+    <div class="card-title">Автономный режим сканера</div>
+    <p class="hint">Сканер постоянно ждёт палец и сам проверяет доступ — как на турникете.
+      Пока режим включён, ручное сканирование и регистрация недоступны.
+      После перезапуска сервера режим включится снова.</p>
+    <div class="autoscan-status">
+      <span class="autoscan-dot" id="as-dot"></span>
+      <strong id="as-state">—</strong>
+      <span class="hint" id="as-meta"></span>
+    </div>
+    <div class="result" id="as-error" hidden></div>
+    <button class="btn btn-primary btn-block" type="button" id="btn-autoscan">Запустить автономно сканер</button>
+    <div class="log-list autoscan-log" id="as-log"></div>
+  </div>
+
   <div class="card enroll-card" id="enroll-card">
     <div class="steps">
       <div class="step" id="st-data"><span>1</span> Данные</div>
@@ -296,6 +311,52 @@ document.getElementById("btn-auth").onclick = async () => {
   }
 };
 
+// --- Автономный режим сканера ---
+let asRunning = false, asTimer = null;
+
+function renderAutoscan(s) {
+  asRunning = !!s.running;
+  const btn = document.getElementById("btn-autoscan");
+  btn.textContent = asRunning ? "Остановить автономный режим" : "Запустить автономно сканер";
+  btn.className = "btn btn-block " + (asRunning ? "btn-danger" : "btn-primary");
+  btn.disabled = false;
+  document.getElementById("as-dot").className = "autoscan-dot" +
+    (asRunning ? (s.error ? " warn" : " on") : "");
+  document.getElementById("as-state").textContent = asRunning
+    ? `Работает — сканер ${s.device}` : "Выключен";
+  document.getElementById("as-meta").textContent = asRunning
+    ? `с ${String(s.started_at || "").replace("T", " ")} · пропущено ${s.granted} · отказов ${s.denied}` : "";
+  const errEl = document.getElementById("as-error");
+  errEl.hidden = !s.error;
+  errEl.className = s.error ? "result error" : "result";
+  errEl.textContent = s.error ? "Сканер: " + s.error : "";
+  document.getElementById("as-log").innerHTML = (s.events || []).map(e =>
+    `<div class="log-item"><span>${e.ok ? "OK" : "ERR"}</span><span class="log-name">${esc(e.text)}${e.similarity != null ? ` · ${e.similarity}` : ""}</span><span class="log-time">${e.time}</span></div>`
+  ).join("");
+  ["btn-scan", "btn-auth"].forEach(id => {
+    const b = document.getElementById(id);
+    if (asRunning) b.disabled = true; else if (id === "btn-auth") b.disabled = false;
+  });
+  if (!asRunning) updateScanCount();
+}
+
+async function pollAutoscan() {
+  const { ok, data } = await api("/autoscan/status");
+  if (ok) renderAutoscan(data);
+}
+
+document.getElementById("btn-autoscan").onclick = async () => {
+  const btn = document.getElementById("btn-autoscan");
+  btn.disabled = true;
+  btn.textContent = asRunning ? "Останавливаю…" : "Запускаю…";
+  const { ok, data } = await api(asRunning ? "/autoscan/stop" : "/autoscan/start", { method: "POST" });
+  if (!ok) {
+    btn.disabled = false;
+    alert(data.error || "Ошибка");
+  }
+  pollAutoscan();
+};
+
 (async () => {
   const u = await requireStaff(false);
   await setupNav("register.html");
@@ -304,6 +365,9 @@ document.getElementById("btn-auth").onclick = async () => {
     document.getElementById("gate-card").hidden = false;
     return;
   }
+  document.getElementById("autoscan-card").hidden = false;
+  pollAutoscan();
+  asTimer = setInterval(pollAutoscan, 2000);
   await loadRoles();
   updateScanCount();
   setStep(0);

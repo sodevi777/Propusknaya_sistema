@@ -320,3 +320,13 @@ td { padding: 12px 16px; font-size: 13.5px; }
   .form-row, .scan-grid, .steps { grid-template-columns: 1fr; }
   .nav-logo img { width: 90px; height: 56px; }
 }
+
+/* Автономный режим сканера */
+.autoscan-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.autoscan-status .hint { margin: 0; }
+.autoscan-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.autoscan-dot.on { background: var(--granted); box-shadow: 0 0 0 4px rgba(26,122,74,.15); animation: as-pulse 1.6s infinite; }
+.autoscan-dot.warn { background: #d68910; }
+.autoscan-log { margin-top: 12px; max-height: 260px; overflow-y: auto; }
+.autoscan-log:empty { display: none; }
+@keyframes as-pulse { 50% { box-shadow: 0 0 0 7px rgba(26,122,74,.05); } }
