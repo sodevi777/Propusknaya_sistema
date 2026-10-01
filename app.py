@@ -342,8 +342,10 @@ def init_database():
         pass
     conn.commit()
 
-    c.execute("SELECT id FROM users WHERE username=?", (DEFAULT_ADMIN_USER,))
-    if not c.fetchone():
+    # Первый admin создаётся, только если в базе нет ни одного администратора
+    c.execute("SELECT EXISTS(SELECT 1 FROM users WHERE username=? OR role='admin')",
+              (DEFAULT_ADMIN_USER,))
+    if not c.fetchone()[0]:
         now = datetime.now().isoformat()
         c.execute(
             """INSERT INTO users (name, role, department, email, phone, address, created_at,
@@ -407,10 +409,22 @@ def cleanup_expired_sessions() -> int:
     return deleted
 
 
-def create_backup() -> str:
+def create_backup(prefix: str = "fingerprints") -> str:
+    """Согласованная копия БД в backups/. Ротация (10 шт.) — только для обычных бэкапов;
+    снимки перед сбросом базы (prefix='reset_fingerprints') не удаляются."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest = BACKUP_DIR / f"fingerprints_{ts}.db"
-    shutil.copy2(DB_PATH, dest)
+    dest = BACKUP_DIR / f"{prefix}_{ts}.db"
+    n = 1
+    while dest.exists():
+        n += 1
+        dest = BACKUP_DIR / f"{prefix}_{ts}_{n}.db"
+    conn = get_db()
+    try:
+        out = sqlite3.connect(str(dest))
+        conn._conn.backup(out)   # SQLite backup API: корректная копия даже при открытой БД
+        out.close()
+    finally:
+        conn.close()
     backups = sorted(BACKUP_DIR.glob("fingerprints_*.db"), reverse=True)
     for old in backups[10:]:
         try:
@@ -1489,6 +1503,55 @@ def api_backup():
         return err
     path = create_backup()
     return jsonify({"status": "ok", "backup_path": Path(path).name, "message": f"Бэкап создан: {Path(path).name}"})
+
+
+@app.route("/api/admin/backups")
+def api_backups_list():
+    err = require_admin()
+    if err:
+        return err
+    files = sorted(BACKUP_DIR.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return jsonify([{
+        "name": p.name,
+        "size_kb": round(p.stat().st_size / 1024),
+        "created": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds"),
+        "kind": "reset" if p.name.startswith("reset_") else "backup",
+    } for p in files[:20]])
+
+
+@app.route("/api/admin/new-database", methods=["POST"])
+def api_new_database():
+    """Начать с чистой базы: снимок в backups/reset_*.db, затем очистка всех данных.
+    Учётная запись администратора, который это сделал, сохраняется (логин и пароль)."""
+    err = require_admin()
+    if err:
+        return err
+    if not (request.json or {}).get("confirm"):
+        return _deny("Нужно подтверждение", 400)
+    actor = current_actor()
+    who = actor_name()
+    if AUTOSCAN.running:
+        AUTOSCAN.stop(who)
+    path = create_backup("reset_fingerprints")
+    conn = get_db(); c = conn.cursor()
+    for table in ("fingerprints", "access_log", "enroll_sessions", "audit_log"):
+        c.execute(f"DELETE FROM {table}")
+    if actor:
+        c.execute("DELETE FROM users WHERE id != ?", (actor["id"],))
+    else:
+        c.execute("DELETE FROM users")
+    c.execute("DELETE FROM sqlite_sequence WHERE name IN "
+              "('fingerprints','access_log','audit_log')")
+    conn.commit(); conn.close()
+    with _DENY_LOCK:
+        _RECENT_DENIES.clear()
+    init_database()   # без admin в базе создаст admin / ChangeMe123
+    audit("new_database", actor=who, details=f"старая база: {Path(path).name}")
+    return jsonify({
+        "status": "ok",
+        "backup_path": Path(path).name,
+        "message": f"Создана новая база. Старая сохранена: {Path(path).name}",
+    })
 
 
 @app.route("/api/admin/cleanup", methods=["POST"])

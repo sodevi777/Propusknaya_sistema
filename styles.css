@@ -332,3 +332,14 @@ td { padding: 12px 16px; font-size: 13.5px; }
 .autoscan-log { margin-top: 12px; max-height: 260px; overflow-y: auto; }
 .autoscan-log:empty { display: none; }
 @keyframes as-pulse { 50% { box-shadow: 0 0 0 7px rgba(26,122,74,.05); } }
+
+/* База данных (страница пользователей, только admin) */
+.db-card { margin-bottom: 16px; }
+.db-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.db-head .hint { margin-bottom: 0; }
+.db-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.db-item { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; padding: 6px 10px; background: var(--row-alt); border-radius: 6px; }
+.db-name { font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+.db-meta { color: var(--muted); font-size: 12px; margin-left: auto; }
+.db-kind { font-size: 11px; padding: 2px 8px; border-radius: 20px; background: #e8f3ee; color: var(--granted); white-space: nowrap; }
+.db-kind.reset { background: #fdecea; color: var(--denied); }

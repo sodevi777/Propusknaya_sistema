@@ -28,6 +28,21 @@
   </div>
   <p class="page-sub">Новые пользователи создаются только вместе с отпечатком. Здесь — просмотр, правка анкеты и замена скана.</p>
 
+  <div class="card db-card" id="db-card" hidden>
+    <div class="db-head">
+      <div>
+        <div class="card-title">База данных</div>
+        <p class="hint">Только для администратора. Бэкапы сохраняются в папку <code>backups/</code>.</p>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" type="button" id="btn-backup">Создать бэкап</button>
+        <button class="btn btn-danger" type="button" id="btn-newdb">Новая база</button>
+      </div>
+    </div>
+    <div class="result" id="db-result"></div>
+    <div class="db-list" id="db-list"></div>
+  </div>
+
   <div class="table-wrap">
     <table>
       <thead>
@@ -124,6 +139,53 @@ document.getElementById("users-tbody").addEventListener("click", e => {
   if (btn.dataset.del) deleteUser(+btn.dataset.del, btn.dataset.name);
   if (btn.dataset.unlearn) resetLearned(+btn.dataset.unlearn, btn.dataset.name);
 });
+
+// --- База данных (только admin) ---
+function dbResult(type, text) {
+  const el = document.getElementById("db-result");
+  el.className = "result " + type;
+  el.textContent = text;
+}
+
+async function loadBackups() {
+  const { ok, data } = await api("/admin/backups");
+  const box = document.getElementById("db-list");
+  if (!ok || !data.length) { box.innerHTML = `<div class="hint">Бэкапов пока нет</div>`; return; }
+  box.innerHTML = `<div class="hint">Последние бэкапы:</div>` + data.slice(0, 8).map(b => `
+    <div class="db-item">
+      <span class="db-kind ${b.kind}">${b.kind === "reset" ? "перед новой базой" : "бэкап"}</span>
+      <span class="db-name">${esc(b.name)}</span>
+      <span class="db-meta">${esc(b.created.replace("T", " "))} · ${b.size_kb} КБ</span>
+    </div>`).join("");
+}
+
+document.getElementById("btn-backup").onclick = async () => {
+  const btn = document.getElementById("btn-backup");
+  btn.disabled = true;
+  dbResult("loading", "Создаю бэкап…");
+  const { ok, data } = await api("/admin/backup", { method: "POST" });
+  btn.disabled = false;
+  dbResult(ok ? "success" : "error", ok ? data.message : (data.error || "Ошибка"));
+  loadBackups();
+};
+
+document.getElementById("btn-newdb").onclick = async () => {
+  if (!confirm("Создать новую пустую базу?\n\nТекущая база будет сохранена в backups/. " +
+               "Все пользователи, отпечатки и журнал будут удалены из рабочей базы. " +
+               "Ваша учётная запись администратора останется.")) return;
+  const btn = document.getElementById("btn-newdb");
+  btn.disabled = true;
+  dbResult("loading", "Сохраняю бэкап и создаю новую базу…");
+  const { ok, data } = await api("/admin/new-database", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true }),
+  });
+  btn.disabled = false;
+  dbResult(ok ? "success" : "error", ok ? data.message : (data.error || "Ошибка"));
+  loadUsers();
+  loadBackups();
+};
 
 async function resetLearned(id, name) {
   if (!confirm(`Сбросить выученные шаблоны «${name}»? Шаблоны регистрации останутся.`)) return;
@@ -245,6 +307,10 @@ document.getElementById("modal-fp").addEventListener("click", e => { if (e.targe
   const u = await requireStaff(true);
   await setupNav("users.html");
   if (u) loadUsers();
+  if (u && u.role === "admin") {
+    document.getElementById("db-card").hidden = false;
+    loadBackups();
+  }
 })();
 </script>
 </body>
