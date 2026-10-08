@@ -249,22 +249,38 @@ def web_scan_image(reuse_capture_id: str | None = None):
         raise RuntimeError(f"Сканер недоступен: {last_err}; mock: {e}")
 
 
-_DB_LOCK = threading.Lock()
+# RLock: вложенный get_db() в том же потоке не вешает сервер (обычный Lock — дедлок).
+_DB_LOCK = threading.RLock()
+# Открытые соединения текущего потока — чтобы закрыть «забытые» при исключении.
+_DB_OPEN = threading.local()
+
+
+def _open_conns() -> list:
+    if not hasattr(_DB_OPEN, "conns"):
+        _DB_OPEN.conns = []
+    return _DB_OPEN.conns
 
 
 class _LockedConn:
     def __init__(self, conn):
         self._conn = conn
+        self._closed = False
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
     def close(self):
+        if self._closed:          # повторный close не должен снимать чужую блокировку
+            return
+        self._closed = True
         try:
             self._conn.close()
         finally:
-            if _DB_LOCK.locked():
-                _DB_LOCK.release()
+            try:
+                _open_conns().remove(self)
+            except ValueError:
+                pass
+            _DB_LOCK.release()
 
 
 def get_db():
@@ -275,10 +291,35 @@ def get_db():
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=MEMORY")
         conn.execute("PRAGMA synchronous=OFF")
-        return _LockedConn(conn)
     except Exception:
         _DB_LOCK.release()
         raise
+    locked = _LockedConn(conn)
+    _open_conns().append(locked)
+    return locked
+
+
+def release_thread_db() -> int:
+    """Закрывает соединения, которые поток не закрыл (запрос упал с исключением).
+
+    Незавершённые изменения откатываются, блокировка базы снимается — иначе
+    одна ошибка навсегда вешает весь сервер, включая проверку доступа.
+    """
+    leaked = list(_open_conns())
+    for conn in leaked:
+        try:
+            conn._conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+    if leaked:
+        print(f"[db] Закрыто незакрытых соединений после ошибки: {len(leaked)}")
+    return len(leaked)
+
+
+@app.teardown_request
+def _db_teardown(exc):
+    release_thread_db()
 
 
 def _ensure_column(c, table, name, spec):
@@ -697,13 +738,13 @@ def update_user(uid):
         return jsonify({"error": f"Роль должна быть одной из: {', '.join(ROLES)}"}), 400
     if role and not can_assign_role(role):
         return _deny("Назначать администратора/оператора может только администратор")
+    actor = current_actor()   # до get_db(): current_actor сам открывает базу
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT role FROM users WHERE id=?", (uid,))
     existing = c.fetchone()
     if not existing:
         conn.close()
         return jsonify({"error": "Не найден"}), 404
-    actor = current_actor()
     if actor and actor["role"] != "admin" and existing["role"] in PRIVILEGED_ROLES:
         conn.close()
         return _deny("Оператор не может менять учётные записи администраторов")
@@ -1410,6 +1451,17 @@ class AutoScanner:
         self.device = "остановлен"
 
     def _handle(self, img):
+        try:
+            self._check(img)
+        except Exception as e:
+            # Ошибка проверки не должна ни останавливать сканер, ни держать блокировку БД
+            self.denied += 1
+            self._event(False, f"Ошибка проверки: {e}")
+            print(f"[autoscan] ошибка проверки: {e}")
+        finally:
+            release_thread_db()
+
+    def _check(self, img):
         try:
             fp = process_image_array(img)
         except ValueError as e:
