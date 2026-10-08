@@ -44,7 +44,9 @@ from fp_match import (
     cosine_similarity,
     decide_access,
     encode_fingerprint_image,
+    find_duplicate_owner,
     learning_decision,
+    prepare_template,
     match_pair,
     match_score,
     pick_template_to_evict,
@@ -322,6 +324,70 @@ def _db_teardown(exc):
     release_thread_db()
 
 
+# Кэш расшифрованных и разобранных шаблонов: id -> (hash, user_id, vector, PreparedTemplate).
+# Расшифровка Fernet и разбор вектора — основная цена проверки, поэтому делаем их
+# один раз; при каждом проходе база лишь сверяет список id/hash (новые — догружаем).
+_GALLERY: dict[int, tuple] = {}
+_GALLERY_LOCK = threading.Lock()
+
+
+def load_gallery(c) -> list[tuple]:
+    """Все шаблоны: [(user_id, vector, template_id, PreparedTemplate)] в порядке id."""
+    c.execute("SELECT id, user_id, fingerprint_hash FROM fingerprints ORDER BY id")
+    rows = c.fetchall()
+    with _GALLERY_LOCK:
+        live: dict[int, tuple] = {}
+        missing: list[int] = []
+        for r in rows:
+            hit = _GALLERY.get(r["id"])
+            if hit and hit[0] == r["fingerprint_hash"] and hit[1] == r["user_id"]:
+                live[r["id"]] = hit
+            else:
+                missing.append(r["id"])
+        for s in range(0, len(missing), 500):
+            part = missing[s:s + 500]
+            c.execute(
+                f"SELECT id, user_id, fingerprint_hash, feature_vector FROM fingerprints "
+                f"WHERE id IN ({','.join('?' * len(part))})", part,
+            )
+            for r in c.fetchall():
+                try:
+                    vec = json.loads(decrypt_data(r["feature_vector"]))
+                except Exception:
+                    continue
+                live[r["id"]] = (r["fingerprint_hash"], int(r["user_id"]), vec, prepare_template(vec))
+        _GALLERY.clear()
+        _GALLERY.update(live)
+        return [(v[1], v[2], tid, v[3]) for tid, v in sorted(live.items())]
+
+
+def warm_gallery():
+    """Расшифровать шаблоны заранее (при старте сервера), чтобы первый проход не ждал."""
+    t = time.time()
+    conn = get_db()
+    try:
+        n = len(load_gallery(conn.cursor()))
+    finally:
+        conn.close()
+    print(f"[gallery] Шаблонов в памяти: {n} ({time.time() - t:.1f} с)")
+
+
+def duplicate_error(c, vec: list, exclude_user: int | None = None):
+    """Ответ 409, если этот палец уже зарегистрирован на другого человека, иначе None."""
+    dup = find_duplicate_owner(vec, load_gallery(c), exclude_user=exclude_user)
+    if not dup:
+        return None
+    c.execute("SELECT name FROM users WHERE id=?", (dup["user_id"],))
+    row = c.fetchone()
+    who = row["name"] if row else f"id={dup['user_id']}"
+    return jsonify({
+        "ok": False,
+        "error": (f"Этот палец уже зарегистрирован: «{who}» (сходство {dup['score']:.2f}). "
+                  f"Один палец нельзя записать на двух людей — иначе ни один из них не пройдёт."),
+        "duplicate_user_id": dup["user_id"],
+    }), 409
+
+
 def _ensure_column(c, table, name, spec):
     c.execute(f"PRAGMA table_info({table})")
     if name not in [r[1] for r in c.fetchall()]:
@@ -373,6 +439,7 @@ def init_database():
     _ensure_column(c, "enroll_sessions", "verified", "INTEGER DEFAULT 0")
     _ensure_column(c, "enroll_sessions", "capture_seed", "INTEGER")
     _ensure_column(c, "enroll_sessions", "samples_json", "TEXT")  # список векторов (encrypted JSON)
+    _ensure_column(c, "enroll_sessions", "target_user_id", "INTEGER")  # замена отпечатка у этого id
     # Самообучение: 'enroll' — шаблон регистрации, 'learned' — добавлен при проходе
     _ensure_column(c, "fingerprints", "source", "TEXT DEFAULT 'enroll'")
     _ensure_column(c, "fingerprints", "hits", "INTEGER DEFAULT 0")
@@ -658,6 +725,19 @@ def api_scanner_capture():
     })
 
 
+def _inclusive_end(value: str) -> str:
+    """Граница «по» включительно: в базе время с секундами (2026-10-08T12:00:35.123),
+    а фильтр приходит с точностью до минуты или дня — добираем до конца периода."""
+    value = value.strip()
+    if len(value) == 10:            # 2026-10-08
+        return value + "T23:59:59.999999"
+    if len(value) == 16:            # 2026-10-08T12:00 (datetime-local)
+        return value + ":59.999999"
+    if len(value) == 19:            # 2026-10-08T12:00:35
+        return value + ".999999"
+    return value
+
+
 @app.route("/api/logs")
 def get_logs():
     search    = request.args.get("search", "").strip()
@@ -672,7 +752,7 @@ def get_logs():
     p = []
     if search:    q += " AND u.name LIKE ?";     p.append(f"%{search}%")
     if date_from: q += " AND al.timestamp >= ?"; p.append(date_from)
-    if date_to:   q += " AND al.timestamp <= ?"; p.append(date_to)
+    if date_to:   q += " AND al.timestamp <= ?"; p.append(_inclusive_end(date_to))
     q += " ORDER BY al.timestamp DESC LIMIT 200"
     c.execute(q, p)
     rows = [dict(r) for r in c.fetchall()]
@@ -818,6 +898,11 @@ def enroll_start():
     if c.fetchone():
         conn.close()
         return jsonify({"error": "Этот отпечаток уже зарегистрирован в системе"}), 409
+    # Похожий палец уже есть у другого человека — регистрировать нельзя
+    dup = duplicate_error(c, fp["feature_vector"])
+    if dup:
+        conn.close()
+        return dup
 
     session_id = str(uuid.uuid4())
     now = datetime.now().isoformat()
@@ -876,6 +961,12 @@ def enroll_verify():
             samples = []
     if not samples:
         samples = [json.loads(decrypt_data(row["feature_vector"]))]
+
+    # Каждый скан сверяем с базой: первый мог пройти проверку, а следующий — нет
+    dup = duplicate_error(c, fp2["feature_vector"])
+    if dup:
+        conn.close()
+        return dup
 
     # Новый скан должен быть похож на КАЖДЫЙ уже принятый
     pair_sims = [cosine_similarity(s, fp2["feature_vector"]) for s in samples]
@@ -1095,70 +1186,102 @@ def enroll_cancel():
 
 @app.route("/api/users/<int:uid>/fingerprint", methods=["POST"])
 def add_fingerprint_to_user(uid):
+    """Замена отпечатка: те же 3 согласованных скана, что и при регистрации.
+
+    Первый запрос (без session_id) открывает сессию замены, следующие добавляют сканы.
+    После ENROLL_SAMPLES сканов старые шаблоны (вместе с выученными) заменяются новыми.
+    """
     err = require_privileged()
     if err:
         return err
     cleanup_expired_sessions()
-    conn = get_db(); c = conn.cursor()
-    c.execute("SELECT id FROM users WHERE id=?", (uid,))
-    if not c.fetchone():
-        conn.close()
-        return jsonify({"error": "Пользователь не найден"}), 404
-
     try:
         fp = load_fp_from_payload()
-        session_id = request.form.get("session_id") or (request.json or {}).get("session_id")
-        force = (request.form.get("force") == "1") or ((request.json or {}).get("force") is True)
+        session_id = request.form.get("session_id") or (request.get_json(silent=True) or {}).get("session_id")
     except Exception as e:
-        conn.close()
         return jsonify({"error": str(e)}), 400
 
-    if session_id:
-        c.execute("SELECT feature_vector, fingerprint_hash FROM enroll_sessions WHERE session_id=?", (session_id,))
-        row = c.fetchone()
-        if not row:
-            conn.close()
-            return jsonify({"error": "Сессия не найдена"}), 404
-        vec1 = json.loads(decrypt_data(row["feature_vector"]))
-        hash1 = row["fingerprint_hash"]
-        sim = cosine_similarity(vec1, fp["feature_vector"])
-        if sim < MATCH_THRESHOLD:
-            conn.close()
-            return jsonify({"error": f"Отпечатки не совпадают (сходство {sim:.2f})", "similarity": round(sim, 3)}), 400
-        final_hash, final_vec = hash1, vec1
-        c.execute("DELETE FROM enroll_sessions WHERE session_id=?", (session_id,))
-    else:
-        if not force:
-            session_id = str(uuid.uuid4())
-            now = datetime.now().isoformat()
-            enc_vec = encrypt_data(json.dumps(fp["feature_vector"]))
-            c.execute(
-                "INSERT INTO enroll_sessions (session_id, feature_vector, fingerprint_hash, created_at) VALUES (?,?,?,?)",
-                (session_id, enc_vec, fp["hash"], now)
-            )
-            conn.commit(); conn.close()
-            return jsonify({
-                "status": "awaiting_confirmation",
-                "session_id": session_id,
-                "message": "Приложите палец повторно для подтверждения"
-            })
-        final_hash, final_vec = fp["hash"], fp["feature_vector"]
-
-    c.execute("SELECT user_id FROM fingerprints WHERE fingerprint_hash=? AND user_id != ?", (final_hash, uid))
-    if c.fetchone():
+    conn = get_db(); c = conn.cursor()
+    c.execute("SELECT id, name FROM users WHERE id=?", (uid,))
+    user = c.fetchone()
+    if not user:
         conn.close()
-        return jsonify({"error": "Этот отпечаток уже принадлежит другому пользователю"}), 409
+        return jsonify({"error": "Пользователь не найден"}), 404
+    dup = duplicate_error(c, fp["feature_vector"], exclude_user=uid)
+    if dup:
+        conn.close()
+        return dup
 
-    c.execute("DELETE FROM fingerprints WHERE user_id=?", (uid,))
     now = datetime.now().isoformat()
-    enc_vec = encrypt_data(json.dumps(final_vec))
-    c.execute(
-        "INSERT INTO fingerprints (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at) VALUES (?,?,?,?,?)",
-        (uid, final_hash, enc_vec, fp["minutiae_count"], now)
-    )
+    if not session_id:
+        session_id = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO enroll_sessions
+               (session_id, feature_vector, fingerprint_hash, created_at, verified, samples_json, target_user_id)
+               VALUES (?,?,?,?,0,?,?)""",
+            (session_id, encrypt_data(json.dumps(fp["feature_vector"])), fp["hash"], now,
+             encrypt_data(json.dumps([fp["feature_vector"]])), uid),
+        )
+        conn.commit(); conn.close()
+        return jsonify({
+            "status": "awaiting_samples",
+            "session_id": session_id,
+            "samples_done": 1,
+            "samples_needed": ENROLL_SAMPLES,
+            "message": f"Скан 1/{ENROLL_SAMPLES} принят. Снимите палец и приложите снова.",
+        })
+
+    c.execute("SELECT samples_json FROM enroll_sessions WHERE session_id=? AND target_user_id=?",
+              (session_id, uid))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Сессия замены не найдена или истекла. Начните заново."}), 404
+    samples = json.loads(decrypt_data(row["samples_json"]))
+    min_sim = min(cosine_similarity(v, fp["feature_vector"]) for v in samples)
+    if min_sim < ENROLL_PAIR_THRESHOLD:
+        conn.close()
+        return jsonify({
+            "error": (f"Скан не совпал с предыдущими (мин. сходство {min_sim:.2f} "
+                      f"< {ENROLL_PAIR_THRESHOLD}). Приложите тот же палец."),
+            "similarity": round(min_sim, 3),
+            "samples_done": len(samples),
+            "samples_needed": ENROLL_SAMPLES,
+        }), 400
+    samples.append(fp["feature_vector"])
+    if len(samples) < ENROLL_SAMPLES:
+        c.execute("UPDATE enroll_sessions SET samples_json=? WHERE session_id=?",
+                  (encrypt_data(json.dumps(samples)), session_id))
+        conn.commit(); conn.close()
+        return jsonify({
+            "status": "awaiting_samples",
+            "session_id": session_id,
+            "similarity": round(min_sim, 3),
+            "samples_done": len(samples),
+            "samples_needed": ENROLL_SAMPLES,
+            "message": f"Скан {len(samples)}/{ENROLL_SAMPLES} принят. Снимите палец и приложите снова.",
+        })
+
+    # Все сканы согласованы — заменяем шаблоны (выученные тоже: они от старого пальца)
+    c.execute("DELETE FROM fingerprints WHERE user_id=?", (uid,))
+    for i, vec in enumerate(samples):
+        digest = hashlib.sha256((json.dumps(vec) + str(i) + uuid.uuid4().hex).encode("utf-8")).hexdigest()
+        c.execute(
+            "INSERT INTO fingerprints (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at,source) "
+            "VALUES (?,?,?,?,?,'enroll')",
+            (uid, digest, encrypt_data(json.dumps(vec)), 0, now),
+        )
+    c.execute("DELETE FROM enroll_sessions WHERE session_id=?", (session_id,))
     conn.commit(); conn.close()
-    audit("fp_add", actor=actor_name(), target_id=uid, details=f"hash={final_hash[:12]}…")
-    return jsonify({"status": "fingerprint_added", "user_id": uid})
+    audit("fp_replace", actor=actor_name(), target_id=uid,
+          details=f"{user['name']}: шаблонов {len(samples)}, мин. сходство {min_sim:.2f}")
+    return jsonify({
+        "status": "fingerprint_added",
+        "user_id": uid,
+        "templates": len(samples),
+        "similarity": round(min_sim, 3),
+        "message": f"Отпечаток заменён: сохранено шаблонов {len(samples)}.",
+    })
 
 
 @app.route("/api/users/<int:uid>/learned", methods=["DELETE"])
@@ -1275,15 +1398,7 @@ def api_authenticate():
 def authenticate_features(fp: dict) -> dict:
     """Проверка доступа + журнал + самообучение. Общая для API и автономного сканера."""
     conn = get_db(); c = conn.cursor()
-    c.execute("SELECT id, user_id, feature_vector FROM fingerprints")
-    gallery = []
-    for row in c.fetchall():
-        try:
-            vec = json.loads(decrypt_data(row["feature_vector"]))
-        except Exception:
-            continue
-        gallery.append((int(row["user_id"]), vec, int(row["id"])))
-
+    gallery = load_gallery(c)
     decision = decide_access(fp["feature_vector"], gallery)
     now = datetime.now().isoformat()
     learn_info = None
@@ -1597,6 +1712,8 @@ def api_new_database():
     conn.commit(); conn.close()
     with _DENY_LOCK:
         _RECENT_DENIES.clear()
+    with _GALLERY_LOCK:
+        _GALLERY.clear()
     init_database()   # без admin в базе создаст admin / ChangeMe123
     audit("new_database", actor=who, details=f"старая база: {Path(path).name}")
     return jsonify({
@@ -1641,6 +1758,7 @@ if __name__ == "__main__":
     print(f"  Первый вход: {DEFAULT_ADMIN_USER} / {DEFAULT_ADMIN_PASS}")
     print(f"  Ключ агента: файл .fp_api_key  (заголовок X-Api-Key)")
     print(f"{'='*55}\n")
+    threading.Thread(target=warm_gallery, name="gallery-warmup", daemon=True).start()
     if AutoScanner.FLAG.exists():
         try:
             AUTOSCAN.start(AutoScanner.FLAG.read_text(encoding="utf-8").strip() or "system")

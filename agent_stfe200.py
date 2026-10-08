@@ -162,23 +162,23 @@ def cmd_add_fp(args):
     if not args.uid:
         print("--uid обязателен")
         sys.exit(1)
-    path = capture_fingerprint()
-    code, data = post_image(f"users/{args.uid}/fingerprint", path)
-    if code != 200:
-        print(data.get("error", data))
-        return False
-    if data.get("status") == "awaiting_confirmation":
-        sid = data["session_id"]
-        print("Первый скан принят. Приложите палец повторно...")
-        path2 = capture_fingerprint()
-        code2, data2 = post_image(f"users/{args.uid}/fingerprint", path2, extra={"session_id": sid})
-        if code2 == 200:
-            print(f"Отпечаток добавлен пользователю id={args.uid}")
-            return True
-        print(data2.get("error", data2))
-        return False
-    print(data)
-    return True
+    # Замена отпечатка: 3 согласованных скана, как при регистрации
+    extra = {}
+    while True:
+        path = capture_fingerprint()
+        code, data = post_image(f"users/{args.uid}/fingerprint", path, extra=extra)
+        if code != 200:
+            print(data.get("error", data))
+            if code == 400 and extra:
+                print("Повторите скан того же пальца.")
+                continue
+            return False
+        if data.get("status") == "awaiting_samples":
+            extra = {"session_id": data["session_id"]}
+            print(data.get("message", "Скан принят. Приложите палец снова..."))
+            continue
+        print(f"{data.get('message', 'Отпечаток заменён')} (id={args.uid})")
+        return True
 
 
 def main():
@@ -195,7 +195,7 @@ def main():
     p_conf.add_argument("--department", default="")
     p_conf.add_argument("--email", default="")
     p_conf.add_argument("--phone", default="")
-    p_add = sub.add_parser("add-fp", help="Добавить отпечаток существующему пользователю")
+    p_add = sub.add_parser("add-fp", help="Заменить отпечаток пользователя (3 скана)")
     p_add.add_argument("--uid", type=int, required=True)
     args = parser.parse_args()
     if args.cmd == "auth":

@@ -34,7 +34,7 @@ ENROLL_SAMPLES = 3
 LEARN_MIN_SCORE = 0.83        # не ниже порога допуска + небольшой запас
 LEARN_MIN_MARGIN = 0.06       # отрыв от второго кандидата строже, чем для допуска
 LEARN_DUP_SCORE = 0.97        # почти копия существующего шаблона — не сохраняем
-MAX_LEARNED_TEMPLATES = 20    # лимит «выученных» шаблонов на пользователя
+MAX_LEARNED_TEMPLATES = 10    # лимит «выученных» шаблонов на пользователя
 # Неудачная попытка, после которой тот же человек прошёл в течение окна,
 # тоже запоминается — это как раз «трудный» вариант прикладывания пальца.
 RETRY_WINDOW_SEC = 60
@@ -227,21 +227,165 @@ def match_against_gallery(probe: list, templates: list[list]) -> dict[str, Any]:
     return best
 
 
-def decide_access(probe: list, gallery: list[tuple]) -> dict[str, Any]:
-    """gallery: (user_id, vector) или (user_id, vector, template_id)."""
-    by_user: dict[int, list[list]] = {}
-    tids: dict[int, list] = {}
-    for item in gallery:
-        uid, vec = item[0], item[1]
-        by_user.setdefault(uid, []).append(vec)
-        tids.setdefault(uid, []).append(item[2] if len(item) > 2 else None)
+class PreparedTemplate:
+    """Разобранный шаблон: HOG-поле и точки. Готовится один раз и кэшируется."""
+    __slots__ = ("ver", "hog", "pts", "pad", "n_pts")
 
+    def __init__(self, vec: list):
+        self.ver, hog, self.pts = _split_vector(vec)
+        self.hog = np.ascontiguousarray(hog, dtype=np.float64)
+        self.n_pts = len(self.pts)
+        self.pad = np.full((TOP_KEYPOINTS, 2), np.nan, dtype=np.float32)
+        self.pad[: self.n_pts] = self.pts[:TOP_KEYPOINTS]
+
+
+def prepare_template(vec: list) -> PreparedTemplate:
+    return PreparedTemplate(vec)
+
+
+_BATCH = 512   # шаблонов за один шаг (ограничивает память при сравнении точек)
+
+
+def _batch_orient(h1: np.ndarray, hogs: np.ndarray) -> np.ndarray:
+    """То же, что _orient_score(h1, h2), сразу для всех шаблонов hogs (N, GH, GW, ORI) float64.
+
+    NCC через суммы без копий срезов: b0·a0 = b·a0 (т.к. Σa0 = 0),
+    ‖b0‖² = Σb² − (Σb)²/m.
+    """
+    n = hogs.shape[0]
+    best = np.full(n, -1.0)
+    h1 = h1.astype(np.float64)
+    for dy in range(-MAX_SHIFT, MAX_SHIFT + 1):
+        for dx in range(-MAX_SHIFT, MAX_SHIFT + 1):
+            y1a, y1b = max(0, dy), min(GH, GH + dy)
+            x1a, x1b = max(0, dx), min(GW, GW + dx)
+            y2a, y2b = max(0, -dy), min(GH, GH - dy)
+            x2a, x2b = max(0, -dx), min(GW, GW - dx)
+            a = h1[y1a:y1b, x1a:x1b]
+            m = a.size
+            if m < ORI * 4:
+                continue
+            a0 = a - a.mean()
+            na = np.sqrt(np.einsum("ijk,ijk->", a0, a0))
+            b = hogs[:, y2a:y2b, x2a:x2b]
+            num = np.einsum("nijk,ijk->n", b, a0)
+            sb = np.einsum("nijk->n", b)
+            sbb = np.einsum("nijk,nijk->n", b, b)
+            nb = np.sqrt(np.maximum(sbb - sb * sb / m, 0.0))
+            ncc = np.zeros(n)
+            good = (nb >= 1e-8) & (na >= 1e-8)
+            ncc[good] = num[good] / (na * nb[good])
+            best = np.maximum(best, ncc)
+    return np.clip((best + 1.0) / 2.0, 0.0, 1.0)
+
+
+def _batch_points(p1: np.ndarray, pad: np.ndarray, n2: np.ndarray, thr: float = 0.028) -> np.ndarray:
+    """То же, что _point_score(p1, p2), сразу для всех шаблонов.
+
+    pad: (N, K, 2) точки шаблонов, дополненные NaN; n2: (N,) сколько точек реально.
+    """
+    n = len(n2)
+    out = np.zeros(n)
+    n1 = len(p1)
+    if n1 == 0 or n == 0:
+        return out
+    k = pad.shape[1]
+    diff = p1.astype(np.float32)[None, :, None, :] - pad[:, None, :, :]
+    dist = np.sqrt((diff * diff).sum(axis=-1))          # (N, n1, k), float32 как в оригинале
+    dist = np.where(np.isnan(dist), np.inf, dist)
+    hit1 = (dist.min(axis=2) <= thr).sum(axis=1)        # точки пробы, нашедшие пару
+    valid = np.arange(k)[None, :] < n2[:, None]
+    hit2 = ((dist.min(axis=1) <= thr) & valid).sum(axis=1)
+    has = n2 > 0
+    small_probe = has & (n1 <= n2)
+    out[small_probe] = hit1[small_probe] / n1
+    big_probe = has & (n1 > n2)
+    out[big_probe] = hit2[big_probe] / n2[big_probe]
+    return out
+
+
+def score_gallery(probe: list, prepared: list[PreparedTemplate]) -> dict[str, np.ndarray]:
+    """Сравнение пробы со всеми шаблонами сразу. Результаты совпадают с match_pair()."""
+    pv, h1, p1 = _split_vector(probe)
+    n = len(prepared)
+    block = np.zeros(n)
+    points = np.zeros(n)
+    compat = np.array([t.ver == FEATURE_VERSION for t in prepared], dtype=bool)
+    if pv == FEATURE_VERSION and compat.any():
+        idx = np.flatnonzero(compat)
+        for s in range(0, len(idx), _BATCH):
+            part = idx[s:s + _BATCH]
+            hogs = np.stack([prepared[i].hog for i in part])
+            pad = np.stack([prepared[i].pad for i in part])
+            n2 = np.array([prepared[i].n_pts for i in part])
+            block[part] = _batch_orient(h1, hogs)
+            points[part] = _batch_points(p1, pad, n2)
+    else:
+        compat[:] = False
+    score = 0.90 * block + 0.10 * points
+    score[~compat] = 0.0
+    block[~compat] = 0.0
+    points[~compat] = 0.0
+    ok = compat & (block >= MATCH_MIN_ORIENT) & (points >= MATCH_MIN_POINTS) & (score >= MATCH_THRESHOLD)
+    return {"score": score, "block": block, "points": points, "ok": ok, "compat": compat}
+
+
+def rank_users(probe: list, gallery: list[tuple]) -> list[tuple[float, int, dict]]:
+    """Лучший шаблон каждого пользователя, по убыванию сходства.
+
+    gallery: (user_id, vector[, template_id[, PreparedTemplate]]).
+    """
+    order: list[int] = []
+    rows: dict[int, list[int]] = {}
+    prepared: list[PreparedTemplate] = []
+    tids: list = []
+    for i, item in enumerate(gallery):
+        uid = item[0]
+        if uid not in rows:
+            rows[uid] = []
+            order.append(uid)
+        rows[uid].append(i)
+        tids.append(item[2] if len(item) > 2 else None)
+        prepared.append(item[3] if len(item) > 3 and item[3] is not None else PreparedTemplate(item[1]))
+    if not prepared:
+        return []
+    r = score_gallery(probe, prepared)
     ranked: list[tuple[float, int, dict]] = []
-    for uid, tpls in by_user.items():
-        d = match_against_gallery(probe, tpls)
-        d["template_id"] = tids[uid][d["index"]]
+    for uid in order:
+        idx = rows[uid]
+        j = idx[int(np.argmax(r["score"][idx]))]      # первый максимум — как раньше
+        ok = bool(r["ok"][j])
+        if not r["compat"][j]:
+            reason = "incompatible_template"
+        else:
+            reason = "ok" if ok else "below_threshold"
+        d = {
+            "score": float(r["score"][j]), "block": float(r["block"][j]),
+            "points": float(r["points"][j]), "ok": ok, "reason": reason,
+            "index": idx.index(j), "template_id": tids[j],
+        }
         ranked.append((d["score"], uid, d))
     ranked.sort(key=lambda x: x[0], reverse=True)
+    return ranked
+
+
+def find_duplicate_owner(probe: list, gallery: list[tuple], exclude_user: int | None = None) -> dict | None:
+    """Чей это палец, если система пропустила бы его как другого человека.
+
+    Нужен при регистрации: один палец на двух людей — и оба перестают проходить
+    (отрыв от второго кандидата ≈ 0).
+    """
+    others = [g for g in gallery if g[0] != exclude_user]
+    for score, uid, d in rank_users(probe, others):
+        if d["ok"]:
+            return {"user_id": uid, "score": score}
+        break
+    return None
+
+
+def decide_access(probe: list, gallery: list[tuple]) -> dict[str, Any]:
+    """gallery: (user_id, vector[, template_id[, PreparedTemplate]])."""
+    ranked = rank_users(probe, gallery)
 
     if not ranked:
         return {
