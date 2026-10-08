@@ -1086,6 +1086,12 @@ def enroll_confirm():
     hash1 = row["fingerprint_hash"]
     sim = 1.0
     if fp2 is not None:
+        # Скан, присланный вместе с подтверждением, — такой же полноправный скан:
+        # проверяем на дубль и согласованность и добавляем к шаблонам (раньше терялся)
+        dup = duplicate_error(c, fp2["feature_vector"])
+        if dup:
+            conn.close()
+            return dup
         sim = min(cosine_similarity(s, fp2["feature_vector"]) for s in samples)
         if sim < ENROLL_PAIR_THRESHOLD:
             conn.close()
@@ -1093,10 +1099,14 @@ def enroll_confirm():
                 "error": f"Отпечатки не совпадают (сходство {sim:.2f} < {ENROLL_PAIR_THRESHOLD}).",
                 "similarity": round(sim, 3)
             }), 400
-    elif not row["verified"] or len(samples) < ENROLL_SAMPLES:
+        samples.append(fp2["feature_vector"])
+    if len(samples) < ENROLL_SAMPLES:
         conn.close()
         return jsonify({
-            "error": f"Нужно {ENROLL_SAMPLES} согласованных скана одного пальца перед сохранением."
+            "error": (f"Нужно {ENROLL_SAMPLES} согласованных скана одного пальца перед сохранением "
+                      f"(сейчас {len(samples)})."),
+            "samples_done": len(samples),
+            "samples_needed": ENROLL_SAMPLES,
         }), 400
 
     if user_data["role"] == "admin" and count_admins(conn) >= MAX_ADMINS:

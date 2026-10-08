@@ -49,23 +49,34 @@ def capture_fingerprint(out_path: str | None = None) -> str:
     sys.exit(1)
 
 
-def post_image(endpoint: str, image_path: str, extra: dict | None = None):
-    url = f"{API_BASE.rstrip('/')}/{endpoint.lstrip('/')}"
-    files = {"image": open(image_path, "rb")}
-    data = extra or {}
-    headers = {}
+def _headers() -> dict:
     api_key = os.environ.get("FP_API_KEY", "")
     if not api_key:
         key_file = Path(__file__).parent / ".fp_api_key"
         if key_file.is_file():
             api_key = key_file.read_text(encoding="utf-8").strip()
-    if api_key:
-        headers["X-Api-Key"] = api_key
-    r = requests.post(url, files=files, data=data, headers=headers, timeout=30)
+    return {"X-Api-Key": api_key} if api_key else {}
+
+
+def _post(endpoint: str, data: dict, image_path: str | None = None):
+    url = f"{API_BASE.rstrip('/')}/{endpoint.lstrip('/')}"
+    if image_path:
+        with open(image_path, "rb") as f:
+            r = requests.post(url, files={"image": f}, data=data, headers=_headers(), timeout=30)
+    else:
+        r = requests.post(url, data=data, headers=_headers(), timeout=30)
     try:
         return r.status_code, r.json()
     except Exception:
         return r.status_code, {"error": r.text}
+
+
+def post_image(endpoint: str, image_path: str, extra: dict | None = None):
+    return _post(endpoint, extra or {}, image_path)
+
+
+def post_form(endpoint: str, data: dict):
+    return _post(endpoint, data)
 
 
 def cmd_auth(args):
@@ -123,24 +134,46 @@ def cmd_watch(args):
             pass
 
 
+def collect_enroll_scans(session_id: str, done: int, need: int) -> bool:
+    """Досканировать палец до need согласованных сканов (как на сайте)."""
+    while done < need:
+        print(f"Скан {done + 1}/{need}: снимите палец и приложите снова...")
+        path = capture_fingerprint()
+        code, data = post_image("fingerprint/enroll/verify", path, extra={"session_id": session_id})
+        if code == 200:
+            done = data.get("samples_done", done + 1)
+            print(f"   принят (сходство {data.get('similarity')})")
+            continue
+        print("  ", data.get("error", data))
+        if code == 400:          # не совпал с предыдущими — пробуем ещё раз
+            continue
+        return False             # дубль (409) или сессия истекла (404)
+    return True
+
+
 def cmd_enroll_start(args):
+    """Регистрация из консоли, шаг 1: снять все 3 скана одного пальца."""
     path = capture_fingerprint()
     code, data = post_image("fingerprint/enroll/start", path)
-    if code == 200:
-        print("Первый скан принят")
-        print(f"   session_id = {data['session_id']}")
-        print(f'   python agent_stfe200.py enroll-confirm --session {data["session_id"]} --name "ФИО" --role student')
-        return data["session_id"]
-    print(data.get("error", data))
-    return None
+    if code != 200:
+        print(data.get("error", data))
+        return None
+    sid = data["session_id"]
+    need = data.get("samples_needed", 3)
+    print(f"Скан 1/{need} принят")
+    if not collect_enroll_scans(sid, data.get("samples_done", 1), need):
+        return None
+    print("Все сканы согласованы. Подтвердите регистрацию:")
+    print(f'   python agent_stfe200.py enroll-confirm --session {sid} --name "ФИО" --role student')
+    return sid
 
 
 def cmd_enroll_confirm(args):
+    """Шаг 2: сохранить человека. Недостающие сканы (если есть) снимаются здесь же."""
     if not args.session or not args.name:
         print("--session и --name обязательны")
         sys.exit(1)
-    path = capture_fingerprint()
-    extra = {
+    form = {
         "session_id": args.session,
         "name": args.name,
         "role": args.role or "student",
@@ -148,9 +181,15 @@ def cmd_enroll_confirm(args):
         "email": args.email or "",
         "phone": args.phone or "",
     }
-    code, data = post_image("fingerprint/enroll/confirm", path, extra=extra)
+    code, data = post_form("fingerprint/enroll/confirm", form)
+    if code == 400 and "samples_needed" in data:
+        print(data.get("error"))
+        if not collect_enroll_scans(args.session, data["samples_done"], data["samples_needed"]):
+            return False
+        code, data = post_form("fingerprint/enroll/confirm", form)
     if code == 200:
-        print(f"Зарегистрирован: {data.get('name')} (id={data.get('user_id')}) сходство={data.get('similarity')}")
+        print(f"Зарегистрирован: {data.get('name')} (id={data.get('user_id')}), "
+              f"шаблонов {data.get('templates')}")
         if data.get("temp_password"):
             print(f"   временный пароль: {data['temp_password']}")
     else:
@@ -187,8 +226,8 @@ def main():
     sub.add_parser("auth", help="Однократная проверка доступа")
     p_watch = sub.add_parser("watch", help="Постоянный режим: ждать палец → проверка → снова")
     p_watch.add_argument("--delay", type=float, default=0.8, help="Пауза после проверки, сек")
-    sub.add_parser("enroll-start", help="Начать регистрацию (1-й скан)")
-    p_conf = sub.add_parser("enroll-confirm", help="Подтвердить регистрацию (после сканов)")
+    sub.add_parser("enroll-start", help="Начать регистрацию: 3 скана одного пальца")
+    p_conf = sub.add_parser("enroll-confirm", help="Сохранить человека после сканов")
     p_conf.add_argument("--session", required=True)
     p_conf.add_argument("--name", required=True)
     p_conf.add_argument("--role", default="student", choices=["student", "teacher", "staff", "operator", "admin"])

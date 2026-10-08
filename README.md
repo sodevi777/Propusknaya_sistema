@@ -180,7 +180,13 @@ python tools/new_database.py
 python agent_stfe200.py auth          # одна проверка доступа
 python agent_stfe200.py watch         # постоянный режим (как автономный, но отдельным процессом)
 python agent_stfe200.py add-fp --uid 5    # заменить отпечаток человека (3 скана)
+
+# Регистрация из консоли: сначала 3 скана, потом данные человека
+python agent_stfe200.py enroll-start
+python agent_stfe200.py enroll-confirm --session <id из enroll-start> --name "Иванов Иван" --role student
 ```
+
+Если в сессии меньше 3 согласованных сканов, `enroll-confirm` доснимет недостающие сам.
 
 ## Диагностика сканера
 
