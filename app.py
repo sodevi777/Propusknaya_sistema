@@ -31,25 +31,23 @@ from fp_match import (
     ENROLL_SAMPLES,
     FEATURE_VERSION,
     LEARN_DUP_SCORE,
-    LEARN_MIN_MARGIN,
-    LEARN_MIN_SCORE,
-    MATCH_MARGIN,
-    MATCH_MIN_ORIENT,
-    MATCH_MIN_POINTS,
     MATCH_THRESHOLD,
     MAX_LEARNED_TEMPLATES,
     RETRY_MAX_PER_PASS,
+    RETRY_PAIR_SCORE,
     RETRY_WINDOW_SEC,
     closest_score,
-    cosine_similarity,
     decide_access,
     encode_fingerprint_image,
     find_duplicate_owner,
     learning_decision,
-    prepare_template,
+    match_pair,
     pick_template_to_evict,
     retry_learnable,
+    template_from_store,
+    template_to_store,
 )
+import zk_sdk
 
 # Самообучение базы можно выключить: FP_SELF_LEARN=0
 SELF_LEARN = os.environ.get("FP_SELF_LEARN", "1") != "0"
@@ -139,15 +137,19 @@ def count_admins(conn=None) -> int:
     return n
 
 
-def process_image_array(img: np.ndarray) -> dict:
-    return encode_fingerprint_image(img)
+def process_image_array(img: np.ndarray, template: bytes | None = None) -> dict:
+    """Шаблон ZK скана: от сканера (template) или извлечённый из изображения."""
+    try:
+        return encode_fingerprint_image(img, template)
+    except zk_sdk.ZKUnavailable as e:
+        raise RuntimeError(str(e)) from e
 
 
-def process_image_path(path: str) -> dict:
+def process_image_path(path: str, template: bytes | None = None) -> dict:
     img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
     if img is None:
         raise FileNotFoundError(f"Не удалось прочитать изображение: {path}")
-    return process_image_array(img)
+    return process_image_array(img, template)
 
 
 def load_image_from_request(file_storage) -> np.ndarray:
@@ -180,13 +182,14 @@ def _purge_captures_locked():
             pass
 
 
-def store_capture(img: np.ndarray, seed: int | None, source: str) -> str:
+def store_capture(img: np.ndarray, seed: int | None, source: str, template: bytes | None = None) -> str:
     cid = str(uuid.uuid4())
     path = str(TEMP_DIR / f"cap_{cid}.bmp")
     cv2.imwrite(path, img)
     with _CAP_LOCK:
         _purge_captures_locked()
-        _CAPTURES[cid] = {"path": path, "ts": time.time(), "seed": seed, "source": source}
+        _CAPTURES[cid] = {"path": path, "ts": time.time(), "seed": seed, "source": source,
+                          "template": template}
     return cid
 
 
@@ -209,7 +212,8 @@ def load_fp_from_payload():
         return process_image_array(load_image_from_request(request.files["image"]))
     cid = request.form.get("capture_id") or json_body().get("capture_id")
     if cid:
-        return process_image_path(get_capture_record(cid)["path"])
+        rec = get_capture_record(cid)
+        return process_image_path(rec["path"], rec.get("template"))
     raise ValueError("Нужен скан со сканера (capture_id) или файл image")
 
 
@@ -232,14 +236,15 @@ def web_scan_image(reuse_capture_id: str | None = None):
                 seed = (_CAPTURES.get(reuse_capture_id) or {}).get("seed")
         if seed is None:
             seed = secrets.randbelow(10_000_000) + 1
-        return MockCapture(seed=seed, size=(300, 375)).capture(), seed, "mock"
+        return MockCapture(seed=seed).capture(), seed, "mock", None
     if not _SCANNER_LOCK.acquire(blocking=False):
         raise ScannerBusy("Сканер занят другим снимком. Подождите и повторите.")
     try:
         cap = get_capture(mode, timeout_sec=float(os.environ.get("FP_TIMEOUT", "12")),
                           sensor_index=int(os.environ.get("FP_SENSOR_INDEX", "0")))
         with cap:
-            return cap.capture(), None, "scanner"
+            img, tpl = cap.capture_with_template()
+            return img, None, "scanner", tpl
     except Exception as e:
         raise RuntimeError(f"Сканер недоступен: {str(e).splitlines()[0]}") from e
     finally:
@@ -339,73 +344,92 @@ def _on_too_large(_e):
     return _too_large()
 
 
-# Кэш расшифрованных и разобранных шаблонов: id -> (hash, user_id, vector, PreparedTemplate).
-# Расшифровка Fernet и разбор вектора — основная цена проверки, поэтому делаем их
-# один раз; при каждом проходе база лишь сверяет список id/hash (новые — догружаем).
+# Кэш шаблонов: id строки -> (hash, user_id, шаблон ZK) + тот же набор в кэше ZK
+# (ZKFPM_DBInit), по которому идёт поиск 1:N. Расшифровка — один раз; при каждом
+# проходе база лишь сверяет список id/hash (новые догружаем, удалённые убираем).
+# Старые шаблоны (v4, до перехода на ZK) в поиск не попадают.
 _GALLERY: dict[int, tuple] = {}
 _GALLERY_LOCK = threading.Lock()
+_MATCHER: "zk_sdk.ZKMatcher | None" = None
 
 
-def load_gallery(c) -> list[tuple]:
-    """Все шаблоны: [(user_id, vector, template_id, PreparedTemplate)] в порядке id."""
-    c.execute("SELECT id, user_id, fingerprint_hash FROM fingerprints ORDER BY id")
-    rows = c.fetchall()
+def gallery_matcher() -> "zk_sdk.ZKMatcher":
+    global _MATCHER
     with _GALLERY_LOCK:
-        live: dict[int, tuple] = {}
-        missing: list[int] = []
-        for r in rows:
-            hit = _GALLERY.get(r["id"])
-            if hit and hit[0] == r["fingerprint_hash"] and hit[1] == r["user_id"]:
-                live[r["id"]] = hit
-            else:
-                missing.append(r["id"])
-        for s in range(0, len(missing), 500):
-            part = missing[s:s + 500]
-            c.execute(
-                f"SELECT id, user_id, fingerprint_hash, feature_vector FROM fingerprints "
-                f"WHERE id IN ({','.join('?' * len(part))})", part,
-            )
-            for r in c.fetchall():
-                try:
-                    vec = json.loads(decrypt_data(r["feature_vector"]))
-                except Exception:
-                    continue
-                live[r["id"]] = (r["fingerprint_hash"], int(r["user_id"]), vec, prepare_template(vec))
+        if _MATCHER is None:
+            _MATCHER = zk_sdk.matcher()   # кэш ZK один на процесс
+        return _MATCHER
+
+
+def _parse_row_template(enc: str) -> bytes | None:
+    try:
+        return template_from_store(decrypt_data(enc))
+    except Exception:
+        return None
+
+
+def _sync_gallery(rows: list[tuple], decrypted: dict[int, bytes]) -> dict:
+    """rows: (id, user_id, hash) всех шаблонов v5. decrypted: id -> шаблон для новых."""
+    m = gallery_matcher()
+    with _GALLERY_LOCK:
+        live = {}
+        for tid, uid, h in rows:
+            hit = _GALLERY.get(tid)
+            if hit and hit[0] == h and hit[1] == uid:
+                live[tid] = hit
+            elif decrypted.get(tid):
+                live[tid] = (h, int(uid), decrypted[tid])
+        for tid in set(_GALLERY) - set(live):
+            m.remove(tid)
+        in_cache = m.fids()          # один раз: внутри цикла было O(n²) — 3 с на 13 000 шаблонов
+        for tid, v in live.items():
+            if tid not in in_cache or _GALLERY.get(tid) is not v:
+                m.add(tid, v[2])
         _GALLERY.clear()
         _GALLERY.update(live)
-        return [(v[1], v[2], tid, v[3]) for tid, v in sorted(live.items())]
+        return {"matcher": m, "owner": {tid: v[1] for tid, v in live.items()},
+                "templates": {tid: v[2] for tid, v in live.items()}}
+
+
+def load_gallery(c) -> dict:
+    """Шаблоны v5 базы, синхронизированные с кэшем ZK: {matcher, owner, templates}."""
+    c.execute(f"SELECT id, user_id, fingerprint_hash FROM fingerprints WHERE version={FEATURE_VERSION}")
+    rows = [(r["id"], r["user_id"], r["fingerprint_hash"]) for r in c.fetchall()]
+    with _GALLERY_LOCK:
+        missing = [r[0] for r in rows if not (_GALLERY.get(r[0]) and _GALLERY[r[0]][0] == r[2])]
+    decrypted = {}
+    for s_ in range(0, len(missing), 500):
+        part = missing[s_:s_ + 500]
+        c.execute(f"SELECT id, feature_vector FROM fingerprints WHERE id IN ({','.join('?' * len(part))})", part)
+        for r in c.fetchall():
+            decrypted[r["id"]] = _parse_row_template(r["feature_vector"])
+    return _sync_gallery(rows, decrypted)
 
 
 def warm_gallery():
-    """Расшифровать шаблоны заранее (при старте сервера), чтобы первый проход не ждал.
-
-    База занята только на чтение строк; расшифровка идёт уже без её блокировки
-    (раньше сервер не отвечал всё время прогрева — 7.8 с на 1000 человек).
-    """
+    """Загрузить шаблоны в кэш ZK заранее (при старте сервера), чтобы первый проход не ждал.
+    База занята только на чтение строк; расшифровка — уже без её блокировки."""
     t = time.time()
     conn = get_db()
     try:
         c = conn.cursor()
-        c.execute("SELECT id, user_id, fingerprint_hash, feature_vector FROM fingerprints")
+        c.execute(f"SELECT id, user_id, fingerprint_hash, feature_vector FROM fingerprints "
+                  f"WHERE version={FEATURE_VERSION}")
         rows = [tuple(r) for r in c.fetchall()]
     finally:
         conn.close()
-    ready = {}
-    for tid, uid, h, enc in rows:
-        try:
-            vec = json.loads(decrypt_data(enc))
-        except Exception:
-            continue
-        ready[tid] = (h, int(uid), vec, prepare_template(vec))
-    with _GALLERY_LOCK:
-        for tid, v in ready.items():
-            _GALLERY.setdefault(tid, v)
-    print(f"[gallery] Шаблонов в памяти: {len(ready)} ({time.time() - t:.1f} с)")
+    decrypted = {tid: _parse_row_template(enc) for tid, _, _, enc in rows}
+    try:
+        g_ = _sync_gallery([(tid, uid, h) for tid, uid, h, _ in rows], decrypted)
+        print(f"[gallery] Шаблонов ZK в памяти: {len(g_['owner'])} ({time.time() - t:.1f} с)")
+    except zk_sdk.ZKUnavailable as e:
+        print(f"[gallery] Алгоритм ZK недоступен: {e}")
 
 
-def duplicate_error(c, vec: list, exclude_user: int | None = None):
+def duplicate_error(c, template: bytes, exclude_user: int | None = None):
     """Ответ 409, если этот палец уже зарегистрирован на другого человека, иначе None."""
-    dup = find_duplicate_owner(vec, load_gallery(c), exclude_user=exclude_user)
+    g_ = load_gallery(c)
+    dup = find_duplicate_owner(template, g_["matcher"], g_["owner"], exclude_user=exclude_user)
     if not dup:
         return None
     c.execute("SELECT name FROM users WHERE id=?", (dup["user_id"],))
@@ -413,10 +437,50 @@ def duplicate_error(c, vec: list, exclude_user: int | None = None):
     who = row["name"] if row else f"id={dup['user_id']}"
     return jsonify({
         "ok": False,
-        "error": (f"Этот палец уже зарегистрирован: «{who}» (сходство {dup['score']:.2f}). "
-                  f"Один палец нельзя записать на двух людей — иначе ни один из них не пройдёт."),
+        "error": (f"Этот палец уже зарегистрирован: «{who}» (сходство {dup['score']}). "
+                  f"Один палец нельзя записать на двух людей."),
         "duplicate_user_id": dup["user_id"],
     }), 409
+
+
+def _session_samples(row) -> list[str]:
+    """Сканы сессии регистрации/замены (строки хранения шаблонов ZK)."""
+    try:
+        samples = json.loads(decrypt_data(row["samples_json"])) if row["samples_json"] else []
+    except Exception:
+        samples = []
+    return [x for x in samples if isinstance(x, str) and template_from_store(x)]
+
+
+def _min_pair(samples: list[str], template: bytes) -> int:
+    """Наименьшее сходство нового скана с уже принятыми (все должны быть одним пальцем)."""
+    return min((match_pair(template_from_store(x), template) for x in samples), default=0)
+
+
+def _insert_template(c, uid: int, template: bytes, source: str, now: str) -> int:
+    digest = hashlib.sha256(template + uuid.uuid4().bytes).hexdigest()
+    c.execute(
+        """INSERT INTO fingerprints
+           (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at,source,hits,version)
+           VALUES (?,?,?,?,?,?,0,?)""",
+        (uid, digest, encrypt_data(template_to_store(template)), len(template), now, source,
+         FEATURE_VERSION),
+    )
+    return c.lastrowid
+
+
+def _insert_enroll_templates(c, uid: int, samples: list[str], now: str) -> int:
+    """Шаблоны регистрации: склейка 3 сканов (как в демо ZK) + сами сканы."""
+    tpls = [template_from_store(x) for x in samples]
+    rows = []
+    if len(tpls) >= 3:
+        merged = zk_sdk.shared_matcher().merge(*tpls[:3])
+        if merged:
+            rows.append(merged)
+    rows += tpls
+    for t in rows:
+        _insert_template(c, uid, t, "enroll", now)
+    return len(rows)
 
 
 def _ensure_column(c, table, name, spec):
@@ -476,12 +540,15 @@ def init_database():
     _ensure_column(c, "fingerprints", "source", "TEXT DEFAULT 'enroll'")
     _ensure_column(c, "fingerprints", "hits", "INTEGER DEFAULT 0")
     _ensure_column(c, "fingerprints", "last_matched", "TEXT")
+    # 4 — старый матчер (до 2026-10-12), 5 — алгоритм ZK. Старые в поиск не попадают.
+    _ensure_column(c, "fingerprints", "version", "INTEGER DEFAULT 4")
     try:
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)")
     except sqlite3.OperationalError:
         pass
     # Индексы: без них «Пользователи» на 1000 человек открывались 2 минуты
     c.execute("CREATE INDEX IF NOT EXISTS idx_fp_user ON fingerprints(user_id, source)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_fp_version ON fingerprints(version)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_log_time ON access_log(timestamp)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_log_status ON access_log(status)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_log_user ON access_log(user_id)")
@@ -791,12 +858,12 @@ def api_scanner_capture():
                                  "Остановите его, чтобы сканировать вручную."}), 409
     reuse = data.get("reuse_capture_id")
     try:
-        img, seed, source = web_scan_image(reuse)
+        img, seed, source, tpl = web_scan_image(reuse)
     except ScannerBusy as e:
         return jsonify({"error": str(e)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 503
-    cid = store_capture(img, seed, source)
+    cid = store_capture(img, seed, source, tpl)
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
     preview = ""
     if ok:
@@ -872,10 +939,12 @@ def get_users():
         SELECT u.id, u.name, u.role, u.department, u.email, u.phone, u.address, u.created_at,
                u.username,
                COALESCE(f.fp_count, 0) AS fp_count,
-               COALESCE(f.learned_count, 0) AS learned_count
+               COALESCE(f.learned_count, 0) AS learned_count,
+               COALESCE(f.legacy_count, 0) AS legacy_count
         FROM users u
-        LEFT JOIN (SELECT user_id, COUNT(*) AS fp_count,
-                          SUM(source = 'learned') AS learned_count
+        LEFT JOIN (SELECT user_id, SUM(version = 5) AS fp_count,
+                          SUM(source = 'learned' AND version = 5) AS learned_count,
+                          SUM(version < 5) AS legacy_count
                    FROM fingerprints GROUP BY user_id) f ON f.user_id = u.id
         ORDER BY u.name""")
     rows = [dict(r) for r in c.fetchall()]
@@ -1011,7 +1080,7 @@ def enroll_start():
 
     conn = get_db(); c = conn.cursor()
     # Похожий палец уже есть у другого человека — регистрировать нельзя
-    dup = duplicate_error(c, fp["feature_vector"])
+    dup = duplicate_error(c, fp["template"])
     if dup:
         conn.close()
         return dup
@@ -1029,14 +1098,13 @@ def enroll_start():
     )
     conn.commit(); conn.close()
     audit("enroll_start", actor=actor_name(),
-          details=f"session={session_id[:8]}… minutiae={fp['minutiae_count']}")
+          details=f"session={session_id[:8]}… шаблон {len(fp['template'])} байт")
     remaining = ENROLL_SAMPLES - 1
     return jsonify({
         "status": "awaiting_samples",
         "session_id": session_id,
         "samples_done": 1,
         "samples_needed": ENROLL_SAMPLES,
-        "minutiae_count": fp["minutiae_count"],
         "message": f"Скан 1/{ENROLL_SAMPLES} принят. Приложите тот же палец ещё {remaining} раз(а)."
     })
 
@@ -1057,41 +1125,32 @@ def enroll_verify():
 
     conn = get_db(); c = conn.cursor()
     c.execute(
-        "SELECT feature_vector, samples_json, verified FROM enroll_sessions WHERE session_id=?",
+        "SELECT samples_json FROM enroll_sessions WHERE session_id=? AND target_user_id IS NULL",
         (session_id,),
     )
     row = c.fetchone()
-    if not row:
+    samples = _session_samples(row) if row else []
+    if not samples:
         conn.close()
         return jsonify({"error": "Сессия регистрации не найдена или истекла."}), 404
 
-    samples = []
-    if row["samples_json"]:
-        try:
-            samples = json.loads(decrypt_data(row["samples_json"]))
-        except Exception:
-            samples = []
-    if not samples:
-        samples = [json.loads(decrypt_data(row["feature_vector"]))]
-
     # Каждый скан сверяем с базой: первый мог пройти проверку, а следующий — нет
-    dup = duplicate_error(c, fp2["feature_vector"])
+    dup = duplicate_error(c, fp2["template"])
     if dup:
         conn.close()
         return dup
 
-    # Новый скан должен быть похож на КАЖДЫЙ уже принятый
-    pair_sims = [cosine_similarity(s, fp2["feature_vector"]) for s in samples]
-    min_sim = min(pair_sims) if pair_sims else 0.0
+    # Новый скан должен быть тем же пальцем, что и КАЖДЫЙ уже принятый
+    min_sim = _min_pair(samples, fp2["template"])
     if min_sim < ENROLL_PAIR_THRESHOLD:
         conn.close()
         return jsonify({
             "ok": False,
             "error": (
-                f"Скан не совпал с предыдущими (мин. сходство {min_sim:.2f} "
-                f"< {ENROLL_PAIR_THRESHOLD}). Приложите тот же палец."
+                f"Скан не совпал с предыдущими (сходство {min_sim} < {ENROLL_PAIR_THRESHOLD}). "
+                f"Приложите тот же палец."
             ),
-            "similarity": round(min_sim, 3),
+            "similarity": min_sim,
             "samples_done": len(samples),
             "samples_needed": ENROLL_SAMPLES,
         }), 400
@@ -1099,7 +1158,6 @@ def enroll_verify():
     samples.append(fp2["feature_vector"])
     done = len(samples) >= ENROLL_SAMPLES
     enc_samples = encrypt_data(json.dumps(samples))
-    # feature_vector оставляем первым сканом (НЕ среднее) — auth идёт по всем samples
     c.execute(
         "UPDATE enroll_sessions SET samples_json=?, verified=? WHERE session_id=?",
         (enc_samples, 1 if done else 0, session_id),
@@ -1110,7 +1168,7 @@ def enroll_verify():
         return jsonify({
             "ok": True,
             "complete": False,
-            "similarity": round(min_sim, 3),
+            "similarity": min_sim,
             "samples_done": len(samples),
             "samples_needed": ENROLL_SAMPLES,
             "message": f"Скан {len(samples)}/{ENROLL_SAMPLES} принят. Снимите палец и приложите снова.",
@@ -1118,7 +1176,7 @@ def enroll_verify():
     return jsonify({
         "ok": True,
         "complete": True,
-        "similarity": round(min_sim, 3),
+        "similarity": min_sim,
         "samples_done": len(samples),
         "samples_needed": ENROLL_SAMPLES,
         "message": f"Все {ENROLL_SAMPLES} скана согласованы. Можно подтвердить регистрацию.",
@@ -1179,37 +1237,28 @@ def enroll_confirm():
 
     conn = get_db(); c = conn.cursor()
     c.execute(
-        "SELECT feature_vector, fingerprint_hash, verified, samples_json FROM enroll_sessions WHERE session_id=?",
+        "SELECT samples_json FROM enroll_sessions WHERE session_id=? AND target_user_id IS NULL",
         (session_id,),
     )
     row = c.fetchone()
-    if not row:
+    samples = _session_samples(row) if row else []
+    if not samples:
         conn.close()
         return jsonify({"error": "Сессия регистрации не найдена или истекла."}), 404
-
-    samples = []
-    if row["samples_json"]:
-        try:
-            samples = json.loads(decrypt_data(row["samples_json"]))
-        except Exception:
-            samples = []
-    if not samples:
-        samples = [json.loads(decrypt_data(row["feature_vector"]))]
-    hash1 = row["fingerprint_hash"]
-    sim = 1.0
+    sim = None
     if fp2 is not None:
         # Скан, присланный вместе с подтверждением, — такой же полноправный скан:
-        # проверяем на дубль и согласованность и добавляем к шаблонам (раньше терялся)
-        dup = duplicate_error(c, fp2["feature_vector"])
+        # проверяем на дубль и согласованность и добавляем к шаблонам
+        dup = duplicate_error(c, fp2["template"])
         if dup:
             conn.close()
             return dup
-        sim = min(cosine_similarity(s, fp2["feature_vector"]) for s in samples)
+        sim = _min_pair(samples, fp2["template"])
         if sim < ENROLL_PAIR_THRESHOLD:
             conn.close()
             return jsonify({
-                "error": f"Отпечатки не совпадают (сходство {sim:.2f} < {ENROLL_PAIR_THRESHOLD}).",
-                "similarity": round(sim, 3)
+                "error": f"Отпечатки не совпадают (сходство {sim} < {ENROLL_PAIR_THRESHOLD}).",
+                "similarity": sim,
             }), 400
         samples.append(fp2["feature_vector"])
     if len(samples) < ENROLL_SAMPLES:
@@ -1262,27 +1311,22 @@ def enroll_confirm():
          user_data["username"], pwd_hash, must_change)
     )
     uid = c.lastrowid
-    # Каждый скан — отдельный шаблон. Auth берёт лучший. БЕЗ усреднения.
-    for i, vec in enumerate(samples):
-        digest = hashlib.sha256((json.dumps(vec) + str(i)).encode("utf-8")).hexdigest()
-        c.execute(
-            "INSERT INTO fingerprints (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at) VALUES (?,?,?,?,?)",
-            (uid, digest, encrypt_data(json.dumps(vec)), 0, now)
-        )
+    # Склейка 3 сканов (как в демо ZK) + сами сканы: поиск берёт лучший
+    n_tpl = _insert_enroll_templates(c, uid, samples, now)
     c.execute("DELETE FROM enroll_sessions WHERE session_id=?", (session_id,))
     conn.commit(); conn.close()
 
     audit("enroll_confirm", actor=actor_name(),
-          target_id=uid, details=f"{user_data['name']} ({user_data['role']}) templates={len(samples)}")
+          target_id=uid, details=f"{user_data['name']} ({user_data['role']}) templates={n_tpl}")
     result = {
         "status": "registered",
         "ok": True,
         "user_id": uid,
         "name": user_data["name"],
         "role": user_data["role"],
-        "templates": len(samples),
-        "similarity": round(sim, 3),
-        "message": f"Регистрация успешна. Сохранено шаблонов: {len(samples)}.",
+        "templates": n_tpl,
+        "similarity": sim,
+        "message": f"Регистрация успешна. Сохранено шаблонов: {n_tpl}.",
     }
     if temp_pass and must_change:
         result["temp_password"] = temp_pass
@@ -1333,7 +1377,7 @@ def add_fingerprint_to_user(uid):
     if actor and actor["role"] != "admin" and user["role"] in PRIVILEGED_ROLES:
         conn.close()
         return _deny("Оператор не может менять отпечаток администратора или оператора")
-    dup = duplicate_error(c, fp["feature_vector"], exclude_user=uid)
+    dup = duplicate_error(c, fp["template"], exclude_user=uid)
     if dup:
         conn.close()
         return dup
@@ -1345,7 +1389,7 @@ def add_fingerprint_to_user(uid):
             """INSERT INTO enroll_sessions
                (session_id, feature_vector, fingerprint_hash, created_at, verified, samples_json, target_user_id)
                VALUES (?,?,?,?,0,?,?)""",
-            (session_id, encrypt_data(json.dumps(fp["feature_vector"])), fp["hash"], now,
+            (session_id, encrypt_data(fp["feature_vector"]), fp["hash"], now,
              encrypt_data(json.dumps([fp["feature_vector"]])), uid),
         )
         conn.commit(); conn.close()
@@ -1363,14 +1407,14 @@ def add_fingerprint_to_user(uid):
     if not row:
         conn.close()
         return jsonify({"error": "Сессия замены не найдена или истекла. Начните заново."}), 404
-    samples = json.loads(decrypt_data(row["samples_json"]))
-    min_sim = min(cosine_similarity(v, fp["feature_vector"]) for v in samples)
+    samples = _session_samples(row)
+    min_sim = _min_pair(samples, fp["template"])
     if min_sim < ENROLL_PAIR_THRESHOLD:
         conn.close()
         return jsonify({
-            "error": (f"Скан не совпал с предыдущими (мин. сходство {min_sim:.2f} "
-                      f"< {ENROLL_PAIR_THRESHOLD}). Приложите тот же палец."),
-            "similarity": round(min_sim, 3),
+            "error": (f"Скан не совпал с предыдущими (сходство {min_sim} < {ENROLL_PAIR_THRESHOLD}). "
+                      f"Приложите тот же палец."),
+            "similarity": min_sim,
             "samples_done": len(samples),
             "samples_needed": ENROLL_SAMPLES,
         }), 400
@@ -1382,7 +1426,7 @@ def add_fingerprint_to_user(uid):
         return jsonify({
             "status": "awaiting_samples",
             "session_id": session_id,
-            "similarity": round(min_sim, 3),
+            "similarity": min_sim,
             "samples_done": len(samples),
             "samples_needed": ENROLL_SAMPLES,
             "message": f"Скан {len(samples)}/{ENROLL_SAMPLES} принят. Снимите палец и приложите снова.",
@@ -1390,23 +1434,17 @@ def add_fingerprint_to_user(uid):
 
     # Все сканы согласованы — заменяем шаблоны (выученные тоже: они от старого пальца)
     c.execute("DELETE FROM fingerprints WHERE user_id=?", (uid,))
-    for i, vec in enumerate(samples):
-        digest = hashlib.sha256((json.dumps(vec) + str(i) + uuid.uuid4().hex).encode("utf-8")).hexdigest()
-        c.execute(
-            "INSERT INTO fingerprints (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at,source) "
-            "VALUES (?,?,?,?,?,'enroll')",
-            (uid, digest, encrypt_data(json.dumps(vec)), 0, now),
-        )
+    n_tpl = _insert_enroll_templates(c, uid, samples, now)
     c.execute("DELETE FROM enroll_sessions WHERE session_id=?", (session_id,))
     conn.commit(); conn.close()
     audit("fp_replace", actor=actor_name(), target_id=uid,
-          details=f"{user['name']}: шаблонов {len(samples)}, мин. сходство {min_sim:.2f}")
+          details=f"{user['name']}: шаблонов {n_tpl}, мин. сходство {min_sim}")
     return jsonify({
         "status": "fingerprint_added",
         "user_id": uid,
-        "templates": len(samples),
-        "similarity": round(min_sim, 3),
-        "message": f"Отпечаток заменён: сохранено шаблонов {len(samples)}.",
+        "templates": n_tpl,
+        "similarity": min_sim,
+        "message": f"Отпечаток заменён: сохранено шаблонов {n_tpl}.",
     })
 
 
@@ -1439,39 +1477,28 @@ _RECENT_DENIES: list[dict] = []
 _DENY_LOCK = threading.Lock()
 
 
-def _remember_deny(vec: list, decision: dict):
-    if not decision.get("candidate_user_id"):
-        return
+def _remember_deny(template: bytes):
+    """Неудачная попытка — кандидат на обучение, если следом пройдёт тот же палец."""
     now = time.time()
     with _DENY_LOCK:
         _RECENT_DENIES[:] = [d for d in _RECENT_DENIES if now - d["ts"] <= RETRY_WINDOW_SEC]
-        _RECENT_DENIES.append({
-            "ts": now, "vec": vec,
-            "uid": decision["candidate_user_id"], "score": decision["score"],
-            "margin": decision.get("margin"),
-        })
+        _RECENT_DENIES.append({"ts": now, "tpl": template})
         del _RECENT_DENIES[:-20]
 
 
-def _pop_retry_candidates(uid: int) -> list[dict]:
+def _take_retry_candidates(granted: bytes) -> list[bytes]:
+    """Недавние неудачные сканы ТОГО ЖЕ пальца (уверенно совпадают с успешным)."""
     now = time.time()
     with _DENY_LOCK:
         fresh = [d for d in _RECENT_DENIES if now - d["ts"] <= RETRY_WINDOW_SEC]
-        mine = [d for d in fresh if d["uid"] == uid]
-        _RECENT_DENIES[:] = [d for d in fresh if d["uid"] != uid]
-    return mine
+        mine = [d for d in fresh if retry_learnable(d["tpl"], granted)]
+        _RECENT_DENIES[:] = [d for d in fresh if d not in mine]
+    return [d["tpl"] for d in sorted(mine, key=lambda d: -d["ts"])]
 
 
-def _store_learned(c, uid: int, vec: list, now: str) -> int:
+def _store_learned(c, uid: int, template: bytes, now: str) -> int:
     """Добавляет выученный шаблон; при переполнении вытесняет самый бесполезный."""
-    digest = hashlib.sha256((json.dumps(vec) + uuid.uuid4().hex).encode("utf-8")).hexdigest()
-    c.execute(
-        """INSERT INTO fingerprints
-           (user_id,fingerprint_hash,feature_vector,minutiae_count,registered_at,source,hits)
-           VALUES (?,?,?,?,?,'learned',0)""",
-        (uid, digest, encrypt_data(json.dumps(vec)), 0, now),
-    )
-    new_id = c.lastrowid
+    new_id = _insert_template(c, uid, template, "learned", now)
     # Новый шаблон не вытесняем сразу (у него ещё 0 срабатываний) — иначе база
     # перестанет подстраиваться под изменения пальца после заполнения лимита.
     c.execute(
@@ -1488,26 +1515,32 @@ def _store_learned(c, uid: int, vec: list, now: str) -> int:
     return evicted
 
 
-def _plan_self_learn(probe: list, decision: dict, user_templates: list) -> list[list]:
+def _plan_self_learn(probe: bytes, decision: dict, user_templates: list[bytes],
+                     matcher, owner: dict) -> list[bytes]:
     """Какие сканы добавить к шаблонам после успешного прохода (без обращения к базе)."""
-    plan: list[list] = []
+    plan: list[bytes] = []
     known = list(user_templates)
     if learning_decision(probe, known, decision)["learn"]:
         plan.append(probe)
         known.append(probe)
-    # Неудачные попытки этого же человека за последнюю минуту (свежие — первыми)
-    retried = 0
-    for d in sorted(_pop_retry_candidates(decision["user_id"]), key=lambda x: -x["ts"]):
-        if retried >= RETRY_MAX_PER_PASS:
+    # Неудачные попытки этого же пальца за последнюю минуту (свежие — первыми)
+    uid = decision["user_id"]
+    for tpl in _take_retry_candidates(probe):
+        if len(plan) - (1 if plan and plan[0] is probe else 0) >= RETRY_MAX_PER_PASS:
             break
-        if not retry_learnable(d["vec"], d["score"], probe, d.get("margin")):
+        if closest_score(tpl, known) >= LEARN_DUP_SCORE:
             continue
-        if closest_score(d["vec"], known) >= LEARN_DUP_SCORE:
+        # Чужим скан быть не должен: никто другой в базе с ним не совпадает
+        if find_duplicate_owner(tpl, matcher, owner, exclude_user=uid):
             continue
-        plan.append(d["vec"])
-        known.append(d["vec"])
-        retried += 1
+        plan.append(tpl)
+        known.append(tpl)
     return plan
+
+
+@app.errorhandler(zk_sdk.ZKUnavailable)
+def _on_zk_unavailable(e):
+    return jsonify({"access": False, "error": str(e)}), 503
 
 
 @app.route("/api/fingerprint/authenticate", methods=["POST"])
@@ -1532,21 +1565,32 @@ def api_authenticate():
 def authenticate_features(fp: dict) -> dict:
     """Проверка доступа + журнал + самообучение. Общая для API и автономного сканера.
 
-    База блокируется только на чтение шаблонов и на запись результата; само сравнение
-    (самая долгая часть) идёт без блокировки — параллельные запросы не ждут.
+    База блокируется только на чтение шаблонов и на запись результата; поиск ZK
+    идёт без блокировки базы — параллельные запросы не ждут.
     """
-    probe = fp["feature_vector"]
+    probe = fp["template"]
     conn = get_db()
     try:
-        gallery = load_gallery(conn.cursor())
+        g_ = load_gallery(conn.cursor())
     finally:
         conn.close()
-    decision = decide_access(probe, gallery)
+    decision = decide_access(probe, g_["matcher"], g_["owner"])
+    if decision["reason"] == "empty_gallery":
+        conn = get_db()
+        try:
+            legacy = conn.execute("SELECT COUNT(*) FROM fingerprints WHERE version < ?",
+                                  (FEATURE_VERSION,)).fetchone()[0]
+        finally:
+            conn.close()
+        if legacy:
+            decision["error"] = ("Отпечатки в базе сохранены старым алгоритмом — перерегистрируйте "
+                                 "людей («Пользователи» → «Отпечаток»)")
 
     learn_plan = None
     if decision["access"] and SELF_LEARN:
-        user_tpls = [g[3] for g in gallery if g[0] == decision["user_id"]]
-        learn_plan = _plan_self_learn(probe, decision, user_tpls)
+        uid_ = decision["user_id"]
+        user_tpls = [g_["templates"][f] for f, u in g_["owner"].items() if u == uid_]
+        learn_plan = _plan_self_learn(probe, decision, user_tpls, g_["matcher"], g_["owner"])
 
     now = datetime.now().isoformat()
     learn_info = None
@@ -1555,7 +1599,7 @@ def authenticate_features(fp: dict) -> dict:
     if decision["access"]:
         c.execute("SELECT name, role, department FROM users WHERE id=?", (decision["user_id"],))
         u = c.fetchone()
-        if u is None:   # человека удалили, пока шло сравнение
+        if u is None:   # человека удалили, пока шёл поиск
             decision = {**decision, "access": False, "user_id": None,
                         "error": "Пользователь удалён", "reason": "deleted"}
     if decision["access"]:
@@ -1566,8 +1610,8 @@ def authenticate_features(fp: dict) -> dict:
                       (now, decision["template_id"]))
         if learn_plan is not None:
             learn_info = {"added": 0, "evicted": 0}
-            for vec in learn_plan:
-                learn_info["evicted"] += _store_learned(c, uid, vec, now)
+            for tpl in learn_plan:
+                learn_info["evicted"] += _store_learned(c, uid, tpl, now)
                 learn_info["added"] += 1
         status = "ACCESS_GRANTED"
         result = {
@@ -1576,26 +1620,20 @@ def authenticate_features(fp: dict) -> dict:
             "name": u["name"],
             "role": u["role"],
             "department": u["department"],
-            "similarity": round(decision["score"], 3),
-            "block": round(decision["block"], 3),
-            "points": round(decision["points"], 3),
-            "margin": round(decision["margin"], 3),
+            "similarity": decision["score"],
         }
-        details = result["name"]
+        details = f"{result['name']} (сходство {decision['score']})"
         if learn_info:
             result["learned"] = learn_info["added"]
             if learn_info["added"]:
-                details += f" (база дообучена: +{learn_info['added']})"
+                details += f" — база дообучена: +{learn_info['added']}"
     else:
         uid = None
         status = "ACCESS_DENIED"
         result = {
             "access": False,
             "error": decision["error"] or "Неизвестный отпечаток",
-            "similarity": round(decision["score"], 3),
-            "block": round(decision["block"], 3),
-            "points": round(decision["points"], 3),
-            "margin": round(decision["margin"], 3),
+            "similarity": decision["score"],
             "threshold": MATCH_THRESHOLD,
         }
         details = result["error"]
@@ -1605,10 +1643,10 @@ def authenticate_features(fp: dict) -> dict:
                       (decision.get("candidate_user_id"), decision.get("second_user_id")))
             names = {r["id"]: r["name"] for r in c.fetchall()}
             details += (f" [кандидаты: {names.get(decision.get('candidate_user_id'), '?')} "
-                        f"{decision['score']:.2f} / {names.get(decision.get('second_user_id'), '?')} "
-                        f"{decision.get('second_score', 0):.2f}]")
+                        f"{decision['score']} / {names.get(decision.get('second_user_id'), '?')} "
+                        f"{decision.get('second_score', 0)}]")
         if SELF_LEARN:
-            _remember_deny(probe, decision)
+            _remember_deny(probe)
 
     c.execute(
         "INSERT INTO access_log (user_id,status,timestamp,details) VALUES (?,?,?,?)",
@@ -1709,12 +1747,12 @@ class AutoScanner:
                 self.error = None
                 while not self._stop.is_set():
                     try:
-                        img = cap.capture()
+                        img, tpl = cap.capture_with_template()
                     except RuntimeError as e:
                         if "Таймаут" in str(e):
                             continue          # палец не приложили — ждём дальше
                         raise
-                    self._handle(img)
+                    self._handle(img, tpl)
                     self._stop.wait(self.AFTER_SCAN_SEC)
             except Exception as e:
                 self.device = "ошибка"
@@ -1729,9 +1767,9 @@ class AutoScanner:
                         pass
         self.device = "остановлен"
 
-    def _handle(self, img):
+    def _handle(self, img, tpl=None):
         try:
-            self._check(img)
+            self._check(img, tpl)
         except Exception as e:
             # Ошибка проверки не должна ни останавливать сканер, ни держать блокировку БД
             self.denied += 1
@@ -1740,9 +1778,9 @@ class AutoScanner:
         finally:
             release_thread_db()
 
-    def _check(self, img):
+    def _check(self, img, tpl=None):
         try:
-            fp = process_image_array(img)
+            fp = process_image_array(img, tpl)
         except ValueError as e:
             self.denied += 1
             self._event(False, str(e))
@@ -1803,8 +1841,8 @@ def get_stats():
         (SELECT COUNT(*) FROM users),
         (SELECT COUNT(*) FROM access_log WHERE status='ACCESS_GRANTED'),
         (SELECT COUNT(*) FROM access_log WHERE status='ACCESS_DENIED'),
-        (SELECT COUNT(*) FROM fingerprints),
-        (SELECT COUNT(*) FROM fingerprints WHERE source='learned')""")
+        (SELECT COUNT(*) FROM fingerprints WHERE version = 5),
+        (SELECT COUNT(*) FROM fingerprints WHERE source='learned' AND version = 5)""")
     total, granted, denied, fp_cnt, learned = c.fetchone()
     conn.close()
     return jsonify({"total_users": total, "granted": granted, "denied": denied,
@@ -1816,15 +1854,13 @@ def health():
     return jsonify({
         "status": "ok",
         "scanner": "ZK9500 / ST-FE200 (web capture + agent)",
+        "matcher": "ZKTeco libzkfp (ZKFPM_DBIdentify)",
+        "zk_available": zk_sdk.available()[0],
         "match_threshold": MATCH_THRESHOLD,
-        "match_margin": MATCH_MARGIN,
-        "match_min_orient": MATCH_MIN_ORIENT,
-        "match_min_points": MATCH_MIN_POINTS,
         "feature_version": FEATURE_VERSION,
         "enroll_samples": ENROLL_SAMPLES,
         "self_learn": SELF_LEARN,
-        "learn_min_score": LEARN_MIN_SCORE,
-        "learn_min_margin": LEARN_MIN_MARGIN,
+        "retry_pair_score": RETRY_PAIR_SCORE,
         "max_learned_templates": MAX_LEARNED_TEMPLATES,
         "max_admins": MAX_ADMINS,
         "encryption": "Fernet (AES-128)",
@@ -1882,6 +1918,8 @@ def api_new_database():
     with _DENY_LOCK:
         _RECENT_DENIES.clear()
     with _GALLERY_LOCK:
+        if _MATCHER is not None:
+            _MATCHER.clear()
         _GALLERY.clear()
     init_database()   # без admin в базе создаст admin / ChangeMe123
     audit("new_database", actor=who, details=f"старая база: {Path(path).name}")

@@ -1,9 +1,12 @@
-"""Симуляция: как самообучение базы влияет на процент проходов.
+"""Симуляция: как самообучение базы влияет на процент проходов (алгоритм ZK).
 
-Генерирует синтетические «пальцы», регистрирует каждого по 3 скана
-(аккуратно, как делает оператор), затем моделирует проходы через турникет:
-человек прикладывает палец по-своему (сдвиг/поворот/нажим), каждый раз немного
-иначе. Сравниваем прогон без обучения и с обучением, плюс попытки чужих пальцев.
+Генерирует реалистичные синтетические пальцы (с окончаниями и развилками гребней —
+их распознаёт алгоритм ZK), регистрирует каждого по 3 скана (аккуратно, как делает
+оператор), затем моделирует проходы через турникет: человек прикладывает палец
+по-своему (сдвиг, поворот, неполный контакт), каждый раз немного иначе.
+Сравниваем прогон без обучения и с обучением, плюс попытки незарегистрированных пальцев.
+
+Нужна libzkfp.dll (папка sdk\\).
 
     python tools/simulate_self_learning.py
     python tools/simulate_self_learning.py --users 15 --passes 30
@@ -15,66 +18,29 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fp_match as fm  # noqa: E402
-
-H, W = 375, 300
-
-
-def make_finger(seed: int) -> dict:
-    """Параметры уникального узора: поле фазы из плавных волн + завиток."""
-    r = np.random.RandomState(seed)
-    return {
-        "angle": r.uniform(0, np.pi),
-        "freq": r.uniform(0.085, 0.11),
-        "waves": [(r.uniform(-1, 1, 2) * 0.03, r.uniform(0, 2 * np.pi), r.uniform(8, 25))
-                  for _ in range(5)],
-        "core": (r.uniform(0.3, 0.7) * W, r.uniform(0.3, 0.6) * H),
-        "whorl": r.uniform(1.0, 3.0) * r.choice([-1, 1]),
-    }
+import zk_sdk  # noqa: E402
+from scanner import synthetic_capture  # noqa: E402
 
 
-def render(f: dict, dx=0.0, dy=0.0, rot=0.0, press=1.0, noise=12.0, rng=None) -> np.ndarray:
-    rng = rng or np.random
-    ys, xs = np.indices((H, W)).astype(np.float32)
-    # обратное преобразование: пиксель кадра -> координата на пальце
-    cx, cy = W / 2, H / 2
-    c, s = np.cos(rot), np.sin(rot)
-    x0, y0 = xs - cx - dx, ys - cy - dy
-    u = c * x0 + s * y0 + cx
-    v = -s * x0 + c * y0 + cy
-    a = f["angle"]
-    phase = (u * np.cos(a) + v * np.sin(a)) * f["freq"] * 2 * np.pi
-    for (k, ph, amp) in f["waves"]:
-        phase += amp * np.sin(k[0] * u + k[1] * v + ph)
-    phase += f["whorl"] * np.arctan2(v - f["core"][1], u - f["core"][0])
-    img = 0.5 + 0.5 * np.cos(phase)
-    # пятно контакта: эллипс, размер зависит от нажима
-    mask = ((xs - cx - dx) / (W * 0.42 * press)) ** 2 + ((ys - cy - dy) / (H * 0.45 * press)) ** 2
-    img *= np.clip(1.4 - mask, 0, 1)
-    img = img * 200 + rng.normal(0, noise, img.shape)
-    img = cv2.GaussianBlur(np.clip(img, 0, 255).astype(np.uint8), (3, 3), 0)
-    return 255 - img
+def enroll_scan(seed, rng):
+    return synthetic_capture(seed, rng, dx=rng.normal(0, 4), dy=rng.normal(0, 4),
+                             rot=rng.normal(0, 0.03), press=rng.uniform(0.97, 1.03), noise=10)
 
 
-def enroll_scan(f, rng):
-    return render(f, dx=rng.normal(0, 3), dy=rng.normal(0, 3), rot=rng.normal(0, 0.02),
-                  press=rng.uniform(0.97, 1.03), rng=rng)
+def gate_scan(seed, habit, rng):
+    """Проход: своя привычка + разброс; часто палец касается только частью."""
+    return synthetic_capture(seed, rng, dx=habit[0] + rng.normal(0, 10), dy=habit[1] + rng.normal(0, 10),
+                             rot=habit[2] + rng.normal(0, 0.1), press=rng.uniform(0.35, 0.6),
+                             noise=rng.uniform(10, 30))
 
 
-def gate_scan(f, habit, rng):
-    """Проход: своя привычка + случайный разброс на каждой попытке."""
-    return render(f, dx=habit[0] + rng.normal(0, 7), dy=habit[1] + rng.normal(0, 7),
-                  rot=habit[2] + rng.normal(0, 0.05), press=rng.uniform(0.85, 1.05),
-                  noise=rng.uniform(10, 22), rng=rng)
-
-
-def encode(img):
+def template(img):
     try:
-        return fm.encode_fingerprint_image(img)["feature_vector"]
+        return fm.encode_fingerprint_image(img)["template"]
     except ValueError:
         return None
 
@@ -84,76 +50,83 @@ class Gallery:
 
     def __init__(self, learn: bool):
         self.learn = learn
-        self.tpl: list[dict] = []   # {id, uid, vec, source, hits, t}
+        self.m = zk_sdk.matcher()   # кэш ZK один на процесс — очищаем перед прогоном
+        self.m.clear()
+        self.tpl: dict[int, dict] = {}   # id -> {uid, t, source, hits, clock}
         self.next_id = 1
-        self.denies: list[dict] = []
+        self.denies: list[bytes] = []
         self.clock = 0
 
-    def add(self, uid, vec, source):
-        self.tpl.append({"id": self.next_id, "uid": uid, "vec": vec, "source": source,
-                         "hits": 0, "t": self.clock})
+    @property
+    def owner(self):
+        return {i: v["uid"] for i, v in self.tpl.items()}
+
+    def add(self, uid, t, source):
+        tid = self.next_id
         self.next_id += 1
-        learned = [t for t in self.tpl if t["uid"] == uid and t["source"] == "learned"
-                   and t["id"] != self.next_id - 1]
+        self.tpl[tid] = {"uid": uid, "t": t, "source": source, "hits": 0, "clock": self.clock}
+        self.m.add(tid, t)
+        learned = [i for i, v in self.tpl.items() if v["uid"] == uid and v["source"] == "learned" and i != tid]
         while len(learned) + 1 > fm.MAX_LEARNED_TEMPLATES:
             victim = fm.pick_template_to_evict(
-                [{"id": t["id"], "hits": t["hits"], "last_matched": f"{t['t']:09d}"} for t in learned])
-            self.tpl = [t for t in self.tpl if t["id"] != victim]
-            learned = [t for t in learned if t["id"] != victim]
+                [{"id": i, "hits": self.tpl[i]["hits"], "last_matched": f"{self.tpl[i]['clock']:09d}"} for i in learned])
+            self.m.remove(victim)
+            del self.tpl[victim]
+            learned.remove(victim)
 
-    def auth(self, vec):
+    def auth(self, t):
         self.clock += 1
-        d = fm.decide_access(vec, [(t["uid"], t["vec"], t["id"]) for t in self.tpl])
+        d = fm.decide_access(t, self.m, self.owner)
         if not self.learn:
             return d
         if d["access"]:
             uid = d["user_id"]
-            for t in self.tpl:
-                if t["id"] == d["template_id"]:
-                    t["hits"] += 1
-                    t["t"] = self.clock
-            known = [t["vec"] for t in self.tpl if t["uid"] == uid]
-            if fm.learning_decision(vec, known, d)["learn"]:
-                self.add(uid, vec, "learned")
-                known.append(vec)
+            self.tpl[d["template_id"]]["hits"] += 1
+            self.tpl[d["template_id"]]["clock"] = self.clock
+            known = [v["t"] for v in self.tpl.values() if v["uid"] == uid]
+            plan = []
+            if fm.learning_decision(t, known, d)["learn"]:
+                plan.append(t)
             retried = 0
-            for x in reversed([x for x in self.denies if x["uid"] == uid]):
+            for x in reversed(self.denies):
                 if retried >= fm.RETRY_MAX_PER_PASS:
                     break
-                if fm.retry_learnable(x["vec"], x["score"], vec, x.get("margin")):
-                    self.add(uid, x["vec"], "learned")
+                if fm.retry_learnable(x, t) and fm.closest_score(x, known) < fm.LEARN_DUP_SCORE \
+                        and not fm.find_duplicate_owner(x, self.m, self.owner, exclude_user=uid):
+                    plan.append(x)
                     retried += 1
-            self.denies = [x for x in self.denies if x["uid"] != uid]
-        elif d.get("candidate_user_id"):
-            self.denies = (self.denies + [{"vec": vec, "uid": d["candidate_user_id"], "margin": d.get("margin"),
-                                           "score": d["score"]}])[-20:]
+            self.denies = [x for x in self.denies if not fm.retry_learnable(x, t)]
+            for x in plan:
+                self.add(uid, x, "learned")
+        else:
+            self.denies = (self.denies + [t])[-20:]
         return d
 
 
 def run(learn: bool, n_users: int, n_passes: int, seed: int):
     rng = np.random.RandomState(seed)
-    fingers = [make_finger(1000 + i) for i in range(n_users)]
-    habits = [(rng.normal(0, 14), rng.normal(0, 14), rng.normal(0, 0.12)) for _ in range(n_users)]
+    seeds = [1000 + i for i in range(n_users)]
+    habits = [(rng.normal(0, 25), rng.normal(0, 25), rng.normal(0, 0.25)) for _ in range(n_users)]
     g = Gallery(learn)
-    for uid, f in enumerate(fingers, start=1):
+    for uid, s in enumerate(seeds, start=1):
         n = 0
         while n < fm.ENROLL_SAMPLES:
-            v = encode(enroll_scan(f, rng))
-            if v is not None:
-                g.add(uid, v, "enroll")
+            t = template(enroll_scan(s, rng))
+            if t is not None:
+                g.add(uid, t, "enroll")
                 n += 1
 
     first_try = {"early": [0, 0], "late": [0, 0]}
     wrong = 0
     for p in range(n_passes):
         phase = "early" if p < n_passes // 3 else "late"
-        for uid, f in enumerate(fingers, start=1):
+        for uid, s in enumerate(seeds, start=1):
             ok_first = False
             for attempt in range(3):          # человек пробует до 3 раз
-                v = encode(gate_scan(f, habits[uid - 1], rng))
-                if v is None:
+                t = template(gate_scan(s, habits[uid - 1], rng))
+                if t is None:
                     continue
-                d = g.auth(v)
+                d = g.auth(t)
                 if d["access"] and d["user_id"] != uid:
                     wrong += 1
                 if d["access"] and d["user_id"] == uid:
@@ -162,16 +135,12 @@ def run(learn: bool, n_users: int, n_passes: int, seed: int):
             first_try[phase][0] += int(ok_first)
             first_try[phase][1] += 1
 
-    # чужие пальцы (не зарегистрированы)
-    impostor_ok = 0
-    n_imp = n_users * 5
+    impostor_ok, n_imp = 0, n_users * 5
     for i in range(n_imp):
-        f = make_finger(90_000 + i)
-        v = encode(gate_scan(f, (0, 0, 0), rng))
-        if v is not None:
-            d = fm.decide_access(v, [(t["uid"], t["vec"], t["id"]) for t in g.tpl])
-            impostor_ok += int(d["access"])
-    learned = sum(t["source"] == "learned" for t in g.tpl)
+        t = template(gate_scan(90_000 + i, (0, 0, 0), rng))
+        if t is not None:
+            impostor_ok += int(fm.decide_access(t, g.m, g.owner)["access"])
+    learned = sum(v["source"] == "learned" for v in g.tpl.values())
     return first_try, wrong, impostor_ok, n_imp, learned
 
 

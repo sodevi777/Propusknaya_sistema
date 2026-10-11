@@ -117,7 +117,7 @@ async function loadUsers() {
       <td><strong>${esc(u.name)}</strong>${u.username ? `<div class="hint">${esc(u.username)}</div>` : ""}</td>
       <td>${esc(u.department || "—")}</td>
       <td><span class="role-badge ${roleClass[u.role]||"role-student"}">${esc(ROLE_LABEL[u.role]||u.role)}</span></td>
-      <td><span class="fp-badge ${u.fp_count > 0 ? "has" : ""}">${u.fp_count > 0 ? "есть" : "нет"}</span>${u.learned_count > 0 ? `<div class="hint" title="Шаблоны, которые база добавила сама при проходах">обучено: ${u.learned_count}</div>` : ""}</td>
+      <td><span class="fp-badge ${u.fp_count > 0 ? "has" : ""}">${u.fp_count > 0 ? "есть" : "нет"}</span>${!u.fp_count && u.legacy_count > 0 ? `<div class="hint" title="Отпечаток сохранён старым алгоритмом. Нажмите «Отпечаток» и отсканируйте палец заново (3 раза)">нужна перерегистрация</div>` : ""}${u.learned_count > 0 ? `<div class="hint" title="Шаблоны, которые база добавила сама при проходах">обучено: ${u.learned_count}</div>` : ""}</td>
       <td>${esc(u.email || "—")}</td>
       <td>${esc(u.phone || "—")}</td>
       <td>

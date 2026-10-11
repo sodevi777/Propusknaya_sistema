@@ -17,6 +17,10 @@ class FingerprintCapture(ABC):
     def capture(self) -> np.ndarray:
         ...
 
+    def capture_with_template(self) -> tuple[np.ndarray, bytes | None]:
+        """Снимок и шаблон ZK, если сканер его отдаёт (иначе шаблон извлечёт сервер)."""
+        return self.capture(), None
+
     def capture_to_file(self, path: str) -> str:
         img = self.capture()
         cv2.imwrite(path, img)
@@ -47,184 +51,117 @@ class FileCapture(FingerprintCapture):
         return img
 
 
+# --- Демо-режим: реалистичные синтетические отпечатки ---------------------------
+# Гребни «выращиваются» фильтрами Габора по полю направлений с ядром и дельтой —
+# появляются настоящие окончания и развилки, поэтому алгоритм ZK работает с ними
+# так же, как с живыми пальцами (свой палец ~200–800, чужой 0). Простые полоски
+# ZK отвергает (оценка 0 даже сам с собой).
+SYN_H, SYN_W = 375, 300
+_GABOR = None
+_MASTERS: dict[int, np.ndarray] = {}
+
+
+def _gabor_kernels(n: int = 16, period: float = 8.5) -> list:
+    ks = []
+    for i in range(n):
+        k = cv2.getGaborKernel((19, 19), 3.2, np.pi * i / n, period, 0.9, 0, ktype=cv2.CV_32F)
+        ks.append(k - k.mean())
+    return ks
+
+
+def synthetic_master(seed: int) -> np.ndarray:
+    """Узор пальца для seed (кэшируется): значения −1…1."""
+    global _GABOR
+    if seed in _MASTERS:
+        return _MASTERS[seed]
+    _GABOR = _GABOR or _gabor_kernels()
+    r = np.random.RandomState(seed)
+    ys, xs = np.mgrid[0:SYN_H, 0:SYN_W].astype(np.float32)
+    cx, cy = r.uniform(0.35, 0.65) * SYN_W, r.uniform(0.3, 0.55) * SYN_H
+    dx, dy = cx + r.uniform(-60, 60), cy + r.uniform(90, 150)
+    th = 0.5 * (np.arctan2(ys - cy, xs - cx) - np.arctan2(ys - dy, xs - dx)) + r.uniform(0, np.pi)
+    for _ in range(3):
+        k = r.uniform(-1, 1, 2) * 0.02
+        th += r.uniform(0.1, 0.35) * np.sin(k[0] * xs + k[1] * ys + r.uniform(0, 6.3))
+    bins = (np.mod(th, np.pi) / np.pi * len(_GABOR)).astype(int) % len(_GABOR)
+    img = r.normal(0, 1, (SYN_H, SYN_W)).astype(np.float32)
+    for _ in range(12):
+        out = np.zeros_like(img)
+        for i, k in enumerate(_GABOR):
+            m = bins == i
+            if m.any():
+                out[m] = cv2.filter2D(img, -1, k)[m]
+        img = np.tanh(out / (out.std() + 1e-6) * 1.5)
+    if len(_MASTERS) > 64:
+        _MASTERS.clear()
+    _MASTERS[seed] = img
+    return img
+
+
+def synthetic_capture(seed: int, rng: np.random.RandomState | None = None, dx: float = 0, dy: float = 0,
+                      rot: float = 0.0, press: float = 1.0, noise: float = 12.0) -> np.ndarray:
+    """Один «снимок» синтетического пальца: сдвиг, поворот (рад), нажим, шум."""
+    rng = rng or np.random.RandomState()
+    m = synthetic_master(seed)
+    M = cv2.getRotationMatrix2D((SYN_W / 2, SYN_H / 2), float(np.degrees(rot)), 1.0)
+    M[:, 2] += (dx, dy)
+    img = cv2.warpAffine(m, M, (SYN_W, SYN_H), borderValue=0)
+    ys, xs = np.mgrid[0:SYN_H, 0:SYN_W]
+    e = ((xs - SYN_W / 2 - dx) / (SYN_W * 0.42 * press)) ** 2 + ((ys - SYN_H / 2 - dy) / (SYN_H * 0.46 * press)) ** 2
+    img = img * np.clip(1.3 - e, 0, 1)
+    out = 255 - (img * 0.5 + 0.5) * 200 * (e < 1.3)
+    out = out + rng.normal(0, noise, out.shape)
+    return cv2.GaussianBlur(np.clip(out, 0, 255).astype(np.uint8), (3, 3), 0)
+
+
 class MockCapture(FingerprintCapture):
-    def __init__(self, seed: int = 42, size: tuple = (300, 400)):
+    """Демо-сканер: каждый снимок — тот же синтетический палец (seed), но приложенный
+    немного по-другому, как живой палец."""
+
+    def __init__(self, seed: int = 42, size: tuple = (SYN_H, SYN_W)):
         self.seed = seed
-        self.size = size
 
     def capture(self) -> np.ndarray:
-        rng = np.random.RandomState(self.seed)
-        h, w = self.size
-        img = np.zeros((h, w), dtype=np.uint8)
-        for i in range(8, h - 8, 12):
-            cv2.line(img, (20, i), (w - 20, i + rng.randint(-4, 5)), 200, 2)
-        noise = rng.randint(0, 40, (h, w), dtype=np.uint8)
-        img = cv2.add(img, noise)
-        img = cv2.GaussianBlur(img, (5, 5), 0)
-        return img
+        rng = np.random.RandomState()
+        return synthetic_capture(self.seed, rng, dx=rng.normal(0, 6), dy=rng.normal(0, 6),
+                                 rot=rng.normal(0, 0.06), press=rng.uniform(0.92, 1.03),
+                                 noise=rng.uniform(8, 14))
 
 
-def _libzkfp_candidate_paths(explicit: str | None = None) -> list[str]:
-    """Все разумные места, где может лежать libzkfp.dll."""
-    root = Path(__file__).resolve().parent
-    cwd = Path.cwd()
-    env = os.environ.get("LIBZKFP_DLL") or os.environ.get("FP_DLL") or ""
-    names = ["libzkfp.dll", "libZKFP.dll", "ZKFP.dll"]
-    bases = [
-        root / "sdk",
-        root,
-        cwd / "sdk",
-        cwd,
-        Path(r"C:\Windows\System32"),
-        Path(r"C:\Windows\SysWOW64"),
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ZKTeco",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ZKFinger",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "ZKTeco",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "ZKFinger",
-    ]
-    out: list[str] = []
-    if explicit:
-        out.append(explicit)
-    if env:
-        out.append(env)
-    for base in bases:
-        for name in names:
-            out.append(str(base / name))
-    # уникальные, с сохранением порядка
-    seen = set()
-    uniq = []
-    for p in out:
-        key = os.path.normcase(os.path.abspath(p))
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(p)
-    return uniq
-
-
-_DLL_DIRS: dict[str, object] = {}
-
-
-def _add_dll_dir(dll_dir: str) -> None:
-    """Каталог DLL — в PATH и в список поиска DLL, но только один раз за процесс."""
-    key = os.path.normcase(dll_dir)
-    if key in _DLL_DIRS:
-        return
-    parts = os.environ.get("PATH", "").split(os.pathsep)
-    if key not in (os.path.normcase(x) for x in parts):
-        os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
-    handle = None
-    if hasattr(os, "add_dll_directory"):
-        try:
-            handle = os.add_dll_directory(dll_dir)   # держим ссылку, иначе каталог уберут
-        except Exception:
-            pass
-    _DLL_DIRS[key] = handle
+# Поиск DLL и PATH — общие с матчером (zk_sdk); старые имена оставлены для диагностики
+from zk_sdk import add_dll_dir as _add_dll_dir, candidate_paths as _libzkfp_candidate_paths  # noqa: E402,F401
+import zk_sdk  # noqa: E402
 
 
 class LibZKFPCapture(FingerprintCapture):
-    """Захват через libzkfp.dll (ZKFPM_*) — основной путь для ZK9500 на Windows."""
+    """Захват через libzkfp.dll (ZKFPM_*) — основной путь для ZK9500 на Windows.
+
+    Библиотека общая с матчером (zk_sdk): здесь только открываем/закрываем сканер.
+    ZKFPM_Terminate не вызываем — иначе пропал бы кэш шаблонов матчера.
+    """
 
     def __init__(self, dll_path: str | None = None, timeout_sec: float = 15.0, sensor_index: int = 0):
-        if sys.platform != "win32":
-            raise RuntimeError("libzkfp доступен только на Windows")
-        import ctypes
+        try:
+            rt = zk_sdk.runtime(dll_path)
+        except zk_sdk.ZKUnavailable as e:
+            raise RuntimeError(str(e)) from e
+        self._dll = rt.dll
+        self._dll_path = rt.path
         self.timeout_sec = timeout_sec
         self.sensor_index = sensor_index
-        self._dll = None
         self._handle = None
-        self._w = 0
-        self._h = 0
-
-        candidates = _libzkfp_candidate_paths(dll_path)
-        tried: list[str] = []
-        last: Exception | None = None
-        for p in candidates:
-            exists = os.path.isfile(p)
-            tried.append(f"{'✓' if exists else '·'} {p}")
-            if not exists:
-                continue
-            # Зависимые DLL часто лежат рядом — добавим каталог в PATH (один раз:
-            # раньше PATH удлинялся при каждом скане)
-            dll_dir = str(Path(p).resolve().parent)
-            _add_dll_dir(dll_dir)
-            try:
-                self._dll = ctypes.WinDLL(p)
-                self._dll_path = p
-                break
-            except Exception as e:
-                last = e
-                print(f"[libzkfp] Не удалось загрузить {p}: {e}")
-
-        if self._dll is None:
-            bit = "64" if sys.maxsize > 2**32 else "32"
-            lines = [
-                "Не найден / не загружен libzkfp.dll.",
-                f"Python: {bit}-bit. DLL должна быть той же разрядности.",
-                "Проверенные пути:",
-                *tried[:20],
-                "",
-                "Что сделать:",
-                "  1) Скопируйте libzkfp.dll (и соседние dll из SDK) в папку проекта:\\sdk\\",
-                "  2) Или укажите явно:",
-                '     set LIBZKFP_DLL=C:\\полный\\путь\\к\\libzkfp.dll',
-                "     python scanner.py --mode libzkfp --out test.bmp",
-                "  3) Диагностика: python scanner.py --diagnose",
-            ]
-            if last is not None:
-                lines.insert(1, f"Последняя ошибка загрузки: {last}")
-            raise RuntimeError("\n".join(lines))
-        self._bind(self._dll)
-
-    def _bind(self, dll):
-        import ctypes
-        dll.ZKFPM_Init.restype = ctypes.c_int
-        dll.ZKFPM_Terminate.restype = ctypes.c_int
-        dll.ZKFPM_GetDeviceCount.restype = ctypes.c_int
-        dll.ZKFPM_OpenDevice.argtypes = [ctypes.c_int]
-        dll.ZKFPM_OpenDevice.restype = ctypes.c_void_p
-        dll.ZKFPM_CloseDevice.argtypes = [ctypes.c_void_p]
-        dll.ZKFPM_CloseDevice.restype = ctypes.c_int
-        dll.ZKFPM_GetCaptureParamsEx = getattr(dll, "ZKFPM_GetCaptureParamsEx", None)
-        dll.ZKFPM_AcquireFingerprint.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_ubyte),
-            ctypes.c_uint,
-            ctypes.POINTER(ctypes.c_ubyte),
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        dll.ZKFPM_AcquireFingerprint.restype = ctypes.c_int
-        # Optional parameters API
-        try:
-            dll.ZKFPM_GetParameters.argtypes = [
-                ctypes.c_void_p, ctypes.c_int,
-                ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_uint)
-            ]
-            dll.ZKFPM_GetParameters.restype = ctypes.c_int
-        except Exception:
-            pass
+        self._w, self._h = 300, 375
 
     def open(self) -> None:
         import ctypes
-        print(f"[libzkfp] DLL: {self._dll_path}")
-        print(f"[libzkfp] Python: {64 if sys.maxsize > 2**32 else 32}-bit")
-        rc = self._dll.ZKFPM_Init()
-        print(f"[libzkfp] ZKFPM_Init = {rc}")
-        if rc != 0:
-            raise RuntimeError(f"ZKFPM_Init={rc}")
-        n = self._dll.ZKFPM_GetDeviceCount()
-        print(f"[libzkfp] GetDeviceCount = {n}")
-        if n <= 0:
-            self._dll.ZKFPM_Terminate()
-            raise RuntimeError("Сканер не найден (GetDeviceCount=0)")
-        h = self._dll.ZKFPM_OpenDevice(self.sensor_index)
-        print(f"[libzkfp] OpenDevice({self.sensor_index}) handle={h}")
+        with zk_sdk._LOCK:
+            n = self._dll.ZKFPM_GetDeviceCount()
+            if n <= 0:
+                raise RuntimeError("Сканер не найден (GetDeviceCount=0)")
+            h = self._dll.ZKFPM_OpenDevice(self.sensor_index)
         if not h:
-            self._dll.ZKFPM_Terminate()
-            raise RuntimeError("OpenDevice вернул 0")
+            raise RuntimeError("OpenDevice вернул 0 (сканер занят другой программой?)")
         self._handle = h
-        # Try read width/height
-        self._w, self._h = 300, 375
         try:
             buf = (ctypes.c_ubyte * 4)()
             size = ctypes.c_uint(4)
@@ -235,43 +172,43 @@ class LibZKFPCapture(FingerprintCapture):
                 self._h = int.from_bytes(bytes(buf[:4]), "little")
         except Exception:
             pass
-        print(f"[libzkfp] Готов. Кадр {self._w}×{self._h}")
+        print(f"[libzkfp] Сканер открыт: {self._dll_path}, кадр {self._w}×{self._h}")
 
     def close(self) -> None:
-        if self._handle and self._dll:
+        if self._handle:
             try:
-                self._dll.ZKFPM_CloseDevice(self._handle)
+                with zk_sdk._LOCK:
+                    self._dll.ZKFPM_CloseDevice(self._handle)
             except Exception:
                 pass
             self._handle = None
-            try:
-                self._dll.ZKFPM_Terminate()
-            except Exception:
-                pass
 
     def capture(self) -> np.ndarray:
+        return self.capture_with_template()[0]
+
+    def capture_with_template(self) -> tuple[np.ndarray, bytes | None]:
+        """Снимок и шаблон ZK, который сканер считает сам (раньше выбрасывался)."""
         import ctypes
         import time
         if not self._handle:
             raise RuntimeError("Устройство не открыто")
         img_size = self._w * self._h
         img_buf = (ctypes.c_ubyte * img_size)()
-        tpl_buf = (ctypes.c_ubyte * 2048)()
-        tpl_size = ctypes.c_uint(2048)
-        print(f"[libzkfp] Приложите палец (до {self.timeout_sec} с)…")
+        tpl_buf = (ctypes.c_ubyte * zk_sdk.TEMPLATE_MAX)()
+        tpl_size = ctypes.c_uint(zk_sdk.TEMPLATE_MAX)
         deadline = time.time() + self.timeout_sec
         last = -1
         while time.time() < deadline:
-            tpl_size.value = 2048
-            rc = self._dll.ZKFPM_AcquireFingerprint(
-                self._handle, img_buf, img_size, tpl_buf, ctypes.byref(tpl_size)
-            )
+            tpl_size.value = zk_sdk.TEMPLATE_MAX
+            with zk_sdk._LOCK:
+                rc = self._dll.ZKFPM_AcquireFingerprint(
+                    self._handle, img_buf, img_size, tpl_buf, ctypes.byref(tpl_size)
+                )
             last = rc
             if rc == 0:
-                arr = np.frombuffer(img_buf, dtype=np.uint8).copy()
-                arr = arr.reshape((self._h, self._w))
-                print(f"[libzkfp] Кадр {self._w}×{self._h}, template={tpl_size.value} байт")
-                return arr
+                arr = np.frombuffer(img_buf, dtype=np.uint8).copy().reshape((self._h, self._w))
+                tpl = bytes(tpl_buf[: tpl_size.value]) if tpl_size.value else None
+                return arr, tpl
             time.sleep(0.15)
         raise RuntimeError(f"Таймаут ожидания пальца (последний код {last})")
 

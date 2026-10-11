@@ -215,6 +215,30 @@ DBIdentify/DBMerge/ExtractFromImage; AcquireFingerprint уже отдаёт ZK-�
 RETRY_PAIR_SCORE 0.78→0.86, спорные сканы не заучиваются (retry_learnable(..., failed_margin)),
 RETRY_MAX_PER_PASS=2. Подробности и цифры — `backlog.md`, раздел 6.
 
+## Переход на алгоритм ZK (2026-10-12) — ТЕКУЩЕЕ УСТРОЙСТВО МАТЧЕРА
+
+Пользователь одобрил переход. FEATURE_VERSION=5. Подробности — `backlog.md`, раздел 7.
+- `zk_sdk.py`: runtime (DLL, ZKFPM_Init один раз, без Terminate), `_LOCK` на все вызовы DLL,
+  `matcher()` — ЕДИНСТВЕННЫЙ ZKMatcher: в libzkfp кэш один на процесс (DBInit → тот же handle,
+  DBFree чистит всё, повторный DBAdd fid → −13). `excluding(fids)` — временно убрать из поиска
+- Шкала ZK 0–1000: свой ~100–800, сам с собой 1000, чужой 0. MATCH_THRESHOLD=60 (`FP_ZK_THRESHOLD`)
+- fp_match: decide_access(probe, matcher, owner) — identify ≥ 60 и никто другой не совпал
+  (identify без шаблонов найденного) → иначе reason=ambiguous; find_duplicate_owner; learning:
+  LEARN_DUP_SCORE=800, RETRY_PAIR_SCORE=120, RETRY_MAX_PER_PASS=2, MAX_LEARNED=10;
+  качество скана: шаблон есть и match(t,t) ≥ 500
+- Хранение: feature_vector = Fernet(JSON {"v":5,"zk":base64}); `fingerprints.version` (4/5);
+  v4 не участвуют в поиске, в «Пользователях» legacy_count → «нужна перерегистрация»
+- Регистрация/замена: _insert_enroll_templates — DBMerge(3) + 3 скана = 4 шаблона enroll
+- Сканер: LibZKFPCapture.capture_with_template() отдаёт (img, ZK-шаблон); _CAPTURES хранит
+  template; файлы/агент — ExtractFromImage (~130–190 мс). MockCapture — синтетические пальцы
+  (scanner.synthetic_master: Габор-рост гребней), ZK их распознаёт
+- app: _GALLERY (id→hash,uid,tpl) синхронизируется с кэшем ZK (fids() считать ОДИН раз — было O(n²))
+- Замеры 13 000 шаблонов: проверка ≈ 0.15 с, старт ≈ 2.3 с. Симуляция (касание 35–60%):
+  без обучения 57–66% → с обучением 90–96%, 0 ложных. Реальные снимки: Дмитрий проходит
+  с поворотом 20°/сдвигом/закрытой третью, чужой реальный палец — отказ
+- Рабочая база пользователя: все шаблоны v4 → людей нужно перерегистрировать
+- Не проверено вживую: совместимость шаблона AcquireFingerprint и ExtractFromImage (Z-9)
+
 ## Правила работы с проектом
 
 - Все изменения сразу коммитить и пушить в GitHub (`sodevi777/propusknaya-sistema`, приватный, ветка main)
