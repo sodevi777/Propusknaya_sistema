@@ -38,6 +38,7 @@ from fp_match import (
     MATCH_MIN_POINTS,
     MATCH_THRESHOLD,
     MAX_LEARNED_TEMPLATES,
+    RETRY_MAX_PER_PASS,
     RETRY_WINDOW_SEC,
     closest_score,
     cosine_similarity,
@@ -1447,6 +1448,7 @@ def _remember_deny(vec: list, decision: dict):
         _RECENT_DENIES.append({
             "ts": now, "vec": vec,
             "uid": decision["candidate_user_id"], "score": decision["score"],
+            "margin": decision.get("margin"),
         })
         del _RECENT_DENIES[:-20]
 
@@ -1493,14 +1495,18 @@ def _plan_self_learn(probe: list, decision: dict, user_templates: list) -> list[
     if learning_decision(probe, known, decision)["learn"]:
         plan.append(probe)
         known.append(probe)
-    # Неудачные попытки этого же человека за последнюю минуту
-    for d in _pop_retry_candidates(decision["user_id"]):
-        if not retry_learnable(d["vec"], d["score"], probe):
+    # Неудачные попытки этого же человека за последнюю минуту (свежие — первыми)
+    retried = 0
+    for d in sorted(_pop_retry_candidates(decision["user_id"]), key=lambda x: -x["ts"]):
+        if retried >= RETRY_MAX_PER_PASS:
+            break
+        if not retry_learnable(d["vec"], d["score"], probe, d.get("margin")):
             continue
         if closest_score(d["vec"], known) >= LEARN_DUP_SCORE:
             continue
         plan.append(d["vec"])
         known.append(d["vec"])
+        retried += 1
     return plan
 
 
@@ -1593,6 +1599,14 @@ def authenticate_features(fp: dict) -> dict:
             "threshold": MATCH_THRESHOLD,
         }
         details = result["error"]
+        if decision.get("reason") == "ambiguous":
+            # Имена — только в архив (он виден лишь персоналу), не в публичный ответ сканера
+            c.execute("SELECT id, name FROM users WHERE id IN (?, ?)",
+                      (decision.get("candidate_user_id"), decision.get("second_user_id")))
+            names = {r["id"]: r["name"] for r in c.fetchall()}
+            details += (f" [кандидаты: {names.get(decision.get('candidate_user_id'), '?')} "
+                        f"{decision['score']:.2f} / {names.get(decision.get('second_user_id'), '?')} "
+                        f"{decision.get('second_score', 0):.2f}]")
         if SELF_LEARN:
             _remember_deny(probe, decision)
 

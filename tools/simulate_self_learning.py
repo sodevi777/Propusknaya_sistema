@@ -116,12 +116,16 @@ class Gallery:
             if fm.learning_decision(vec, known, d)["learn"]:
                 self.add(uid, vec, "learned")
                 known.append(vec)
-            for x in [x for x in self.denies if x["uid"] == uid]:
-                if fm.retry_learnable(x["vec"], x["score"], vec):
+            retried = 0
+            for x in reversed([x for x in self.denies if x["uid"] == uid]):
+                if retried >= fm.RETRY_MAX_PER_PASS:
+                    break
+                if fm.retry_learnable(x["vec"], x["score"], vec, x.get("margin")):
                     self.add(uid, x["vec"], "learned")
+                    retried += 1
             self.denies = [x for x in self.denies if x["uid"] != uid]
         elif d.get("candidate_user_id"):
-            self.denies = (self.denies + [{"vec": vec, "uid": d["candidate_user_id"],
+            self.denies = (self.denies + [{"vec": vec, "uid": d["candidate_user_id"], "margin": d.get("margin"),
                                            "score": d["score"]}])[-20:]
         return d
 

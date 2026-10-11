@@ -39,7 +39,11 @@ MAX_LEARNED_TEMPLATES = 10    # лимит «выученных» шаблоно
 # тоже запоминается — это как раз «трудный» вариант прикладывания пальца.
 RETRY_WINDOW_SEC = 60
 RETRY_MIN_SCORE = 0.70        # неудачный скан был близок к этому пользователю
-RETRY_PAIR_SCORE = ENROLL_PAIR_THRESHOLD  # и совпадает с успешным сканом
+# …и совпадает с успешным сканом. Было 0.78 — на реальной базе это пропускало 40% пар
+# РАЗНЫХ людей (их пальцы в этом матчере похожи на 0.77–0.88), и в шаблоны человека
+# могли попадать чужие пальцы. При 0.86 чужих пар проходит 0.4%.
+RETRY_PAIR_SCORE = 0.86
+RETRY_MAX_PER_PASS = 2        # не больше 2 таких шаблонов за проход (было: 11 разом, вытеснив все прежние)
 
 _HOG_LEN = GH * GW * ORI
 _HEADER = 4
@@ -398,23 +402,38 @@ def decide_access(probe: list, gallery: list[tuple]) -> dict[str, Any]:
             "candidate_user_id": best_uid,
         }
 
-    if best_d.get("reason") == "incompatible_template":
+    second_uid = next((uid for sc, uid, _ in ranked[1:] if uid != best_uid), None)
+    reason = best_d.get("reason") or "below_threshold"
+    if reason == "incompatible_template":
         err = "Шаблон в базе устарел — перерегистрируйте отпечаток"
     elif best_score < 0.40:
         err = "Неизвестный отпечаток: совпадений не найдено"
-    else:
+    elif best_d["ok"]:
+        # Пороги пройдены, но второй человек слишком близко — раньше писалось
+        # «нужно ≥ 0.82» при сходстве 0.91, что сбивало с толку
+        reason = "ambiguous"
         err = (
-            f"Неизвестный отпечаток (сходство {best_score:.2f}, "
-            f"нужно ≥ {MATCH_THRESHOLD}; блок={best_d['block']:.2f}, "
-            f"точки={best_d['points']:.2f})"
+            f"Отпечаток похож сразу на двух людей (сходство {best_score:.2f} и {second:.2f}, "
+            f"отрыв {margin:.3f} < {MATCH_MARGIN}). Приложите палец ещё раз, ровнее"
         )
+    else:
+        failed = []
+        if best_score < MATCH_THRESHOLD:
+            failed.append(f"сходство {best_score:.2f} < {MATCH_THRESHOLD}")
+        if best_d["block"] < MATCH_MIN_ORIENT:
+            failed.append(f"узор {best_d['block']:.2f} < {MATCH_MIN_ORIENT}")
+        if best_d["points"] < MATCH_MIN_POINTS:
+            failed.append(f"точки {best_d['points']:.2f} < {MATCH_MIN_POINTS}")
+        err = "Неизвестный отпечаток (" + "; ".join(failed) + ")"
     return {
         "access": False, "user_id": None, "score": best_score,
         "block": best_d["block"], "points": best_d["points"],
-        "margin": margin, "reason": best_d.get("reason") or "below_threshold",
+        "margin": margin, "reason": reason,
         "error": err,
         "template_id": None,
         "candidate_user_id": best_uid,
+        "second_user_id": second_uid,
+        "second_score": second,
     }
 
 
@@ -445,9 +464,17 @@ def learning_decision(probe: list, user_templates: list[list], decision: dict) -
     return {"learn": True, "reason": "ok", "closest": closest}
 
 
-def retry_learnable(failed_probe: list, failed_score: float, granted_probe: list) -> bool:
-    """Неудачная попытка перед успешной: тот же ли это палец."""
+def retry_learnable(failed_probe: list, failed_score: float, granted_probe: list,
+                    failed_margin: float | None = None) -> bool:
+    """Неудачная попытка перед успешной: стоит ли её запомнить.
+
+    Запоминаем «трудное прикладывание» (низкое сходство), но НЕ «спорный» скан,
+    похожий сразу на двух людей: такие сканы размывают границу между людьми,
+    и после них путаются оба.
+    """
     if failed_score < RETRY_MIN_SCORE:
+        return False
+    if failed_margin is not None and failed_margin < LEARN_MIN_MARGIN:
         return False
     return match_pair(failed_probe, granted_probe)["score"] >= RETRY_PAIR_SCORE
 
