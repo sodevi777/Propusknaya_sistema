@@ -162,7 +162,8 @@ python agent_stfe200.py watch
     снимает все 3 скана (`collect_enroll_scans`, повтор при несовпадении), `enroll-confirm`
     шлёт форму без скана и при нехватке доснимает через /enroll/verify
 
-Открыто: 4, 5, 7, 9–13, 15, 16, 18 — исправлять только по запросу пользователя.
+2026-10-11: 4, 5, 7, 9, 10, 11, 12, 15, 16 тоже исправлены — см. `backlog.md` (A-*).
+Открыто: 13 (турникет), 18 (ZK SDK матчер).
 
 ## Следующий этап: интеграция с турникетом
 
@@ -171,6 +172,35 @@ python agent_stfe200.py watch
 Точка интеграции: `authenticate_features()` в app.py (её вызывают и API, и `AutoScanner`) —
 при `access=True` подать команду «открыть» контроллеру турникета.
 Пункты 1–2 (зависания) и 6 (скорость) закрыты 2026-10-08 — к интеграции готово.
+
+## Полный аудит и фиксы (2026-10-11) — подробности в `backlog.md`
+
+`backlog.md` — единый список проблем со статусами (N-* новые, A-* из аудита 08.10).
+Открыты только ⏸: A-13 турникет, A-18 ZK SDK матчер, N-21 biokey не снимает,
+N-22 журнал растёт бесконечно, N-23 удалённые в архиве «Неизвестен».
+
+Что важно помнить об устройстве после фиксов:
+- БД: WAL + synchronous=NORMAL (journal_mode ставится в `init_database`); индексы
+  `idx_fp_user`, `idx_log_time/status/user`, `idx_audit_time`. `fingerprints.db-*` в .gitignore
+- `current_actor()` кэшируется в `flask.g`; `json_body()` вместо `request.json`
+- `authenticate_features`: фаза 1 `load_gallery` под `_DB_LOCK` → сравнение без блокировки →
+  фаза 2 запись; `_plan_self_learn` (без БД) + `_store_learned`. `closest_score()` — пакетно
+- `warm_gallery` читает строки под блокировкой, расшифровывает без неё
+- `is_encrypted` — по префиксу `gAAAAA`, без расшифровки
+- Статика — белый список (`STATIC_ALLOWED_EXT/DIRS`): .md/.py/.db*/ключи → 403
+- Архив `/api/logs`, `GET /api/users/<id>`, `/api/stats` — только privileged; index.html
+  требует входа; `requireStaff` для не-персонала шлёт на login.html (не на index — была бы петля)
+- Демо-сканы только при `FP_MODE=mock` (сайт и агент); `_SCANNER_LOCK` → второй захват 409
+- `update_user`: частичное обновление, лимит админов только при смене роли, нельзя понизить
+  последнего админа, нельзя сделать оператором человека без username
+- Логин: 5 ошибок (логин+IP) → 429 на 300 с; `MAX_CONTENT_LENGTH` 10 МБ → 413 (`before_request`)
+- `safeNext()` в js/app.js — после входа только `*.html` своего сайта (была XSS через next=javascript:)
+- CORS убран, `flask-cors` удалён из requirements; добавлен `waitress` (`python app.py` → waitress)
+- `scanner._add_dll_dir` — PATH/add_dll_directory один раз за процесс
+- `tools/new_database.py` отказывается работать, если сервер отвечает на /api/health
+- Замеры (1000 чел. × 13 шаблонов, 300k журнал): «Пользователи» 119.8 → 0.05 с, старт 2.7 → 0.57 с,
+  статистика 0.33 → 0.03 с, сервер отвечает ≤ 0.6 с во время прогрева/проверок
+- Тесты аудита лежат в scratchpad (не в репо): t5–t14 + dbtest; симуляция 70% → 99%, 0 ложных
 
 ## Правила работы с проектом
 

@@ -20,9 +20,15 @@ SENSOR_INDEX = int(os.environ.get("FP_SENSOR_INDEX", "0"))
 
 def capture_fingerprint(out_path: str | None = None) -> str:
     path = out_path or str(Path(tempfile.gettempdir()) / "stfe200_scan.bmp")
+    mode = os.environ.get("FP_MODE", "libzkfp").lower()
+    if mode == "mock":
+        import random
+        from scanner import MockCapture
+        MockCapture(seed=random.randint(1, 10_000_000)).capture_to_file(path)
+        print(f"[MOCK] Демо-отпечаток (не настоящий палец): {path}")
+        return path
     try:
         from scanner import get_capture
-        mode = os.environ.get("FP_MODE", "libzkfp")
         print(f"[agent] mode={mode}, python={64 if sys.maxsize > 2**32 else 32}-bit")
         cap = get_capture(mode, timeout_sec=CAPTURE_TIMEOUT, sensor_index=SENSOR_INDEX)
         with cap:
@@ -39,13 +45,9 @@ def capture_fingerprint(out_path: str | None = None) -> str:
         print(f"[FILE] Используется изображение: {env_img}")
         return env_img
 
-    try:
-        from scanner import MockCapture
-        MockCapture(seed=42).capture_to_file(path)
-        print(f"[MOCK] Сгенерирован тестовый отпечаток: {path}")
-        return path
-    except Exception as e:
-        print(f"[!] Mock тоже не сработал: {e}")
+    # Демо-скан — только по явной просьбе (FP_MODE=mock). Раньше агент молча подставлял
+    # один и тот же демо-отпечаток, и регистрация без сканера записывала фальшивый палец.
+    print("[!] Скан не получен: сканер недоступен. Для демо без сканера: set FP_MODE=mock")
     sys.exit(1)
 
 

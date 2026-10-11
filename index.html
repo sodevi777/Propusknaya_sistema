@@ -187,9 +187,14 @@ document.getElementById("search-input").addEventListener("input", () => {
   searchTimer = setTimeout(loadLogs, 350);
 });
 
-setupNav("index.html");
-loadStats();
-loadLogs();
+// Архив — персональные данные (ФИО, подразделения): только для админа и оператора
+(async () => {
+  const u = await requireStaff(true);
+  await setupNav("index.html");
+  if (!u) return;
+  loadStats();
+  loadLogs();
+})();
 </script>
 </body>
 </html>

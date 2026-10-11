@@ -210,23 +210,6 @@ def match_pair(vec1: list, vec2: list) -> dict[str, Any]:
     }
 
 
-def match_against_gallery(probe: list, templates: list[list]) -> dict[str, Any]:
-    if not templates:
-        return {
-            "score": 0.0, "block": 0.0, "points": 0.0,
-            "ok": False, "reason": "empty_gallery", "index": -1,
-        }
-    best = None
-    best_i = -1
-    for i, tpl in enumerate(templates):
-        d = match_pair(probe, tpl)
-        if best is None or d["score"] > best["score"]:
-            best, best_i = d, i
-    assert best is not None
-    best["index"] = best_i
-    return best
-
-
 class PreparedTemplate:
     """Разобранный шаблон: HOG-поле и точки. Готовится один раз и кэшируется."""
     __slots__ = ("ver", "hog", "pts", "pad", "n_pts")
@@ -435,6 +418,14 @@ def decide_access(probe: list, gallery: list[tuple]) -> dict[str, Any]:
     }
 
 
+def closest_score(probe: list, templates: list) -> float:
+    """Наибольшее сходство пробы с шаблонами (векторы или PreparedTemplate) — пакетно."""
+    if not templates:
+        return 0.0
+    prepared = [t if isinstance(t, PreparedTemplate) else PreparedTemplate(t) for t in templates]
+    return float(score_gallery(probe, prepared)["score"].max())
+
+
 def learning_decision(probe: list, user_templates: list[list], decision: dict) -> dict[str, Any]:
     """Стоит ли добавить успешный скан к шаблонам пользователя.
 
@@ -448,7 +439,7 @@ def learning_decision(probe: list, user_templates: list[list], decision: dict) -
         return {"learn": False, "reason": "low_score"}
     if decision["margin"] < LEARN_MIN_MARGIN:
         return {"learn": False, "reason": "low_margin"}
-    closest = max((match_pair(probe, t)["score"] for t in user_templates), default=0.0)
+    closest = closest_score(probe, user_templates)
     if closest >= LEARN_DUP_SCORE:
         return {"learn": False, "reason": "duplicate", "closest": closest}
     return {"learn": True, "reason": "ok", "closest": closest}
@@ -477,10 +468,6 @@ def pick_template_to_evict(learned: list[dict]) -> Any:
     return victim["id"]
 
 
-# aliases for app.py compatibility
-def match_score(vec1, vec2):
-    return match_pair(vec1, vec2)
-
-
+# alias: сходство пары шаблонов (используется при регистрации)
 def cosine_similarity(v1, v2):
     return float(match_pair(v1, v2)["score"])

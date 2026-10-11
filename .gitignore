@@ -6,9 +6,8 @@ __pycache__/
 .fp_flask_secret
 .fp_api_key
 fingerprints.db
+fingerprints.db-*
 backups/*.db
-uploads/*
-!uploads/.gitkeep
 *.bmp
 test.bmp
 .DS_Store

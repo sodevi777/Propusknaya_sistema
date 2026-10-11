@@ -3,26 +3,24 @@
 """
 from __future__ import annotations
 
-from flask import Flask, jsonify, request, send_from_directory, session
-from flask_cors import CORS
+from flask import Flask, g, jsonify, request, send_from_directory, session
 from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3, os, json, cv2, numpy as np, hashlib, uuid, tempfile, shutil, threading, secrets, time, base64
+import sqlite3, os, json, cv2, numpy as np, hashlib, uuid, tempfile, threading, secrets, time, base64
 from datetime import datetime, timedelta
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 
 app = Flask(__name__)
-CORS(app, supports_credentials=True)
+# CORS не нужен: сайт и API на одном адресе. Раньше любой сайт мог слать
+# запросы к API с куками вошедшего администратора (смягчалось только SameSite=Lax)
 
 BASE_DIR     = Path(__file__).parent
 DB_PATH      = str(BASE_DIR / "fingerprints.db")
-UPLOAD_DIR   = BASE_DIR / "uploads"
 BACKUP_DIR   = BASE_DIR / "backups"
 TEMP_DIR     = Path(tempfile.gettempdir()) / "fp_enroll"
 KEY_PATH     = BASE_DIR / ".fp_secret.key"
 FLASK_SECRET = BASE_DIR / ".fp_flask_secret"
 API_KEY_PATH = BASE_DIR / ".fp_api_key"
-UPLOAD_DIR.mkdir(exist_ok=True)
 BACKUP_DIR.mkdir(exist_ok=True)
 TEMP_DIR.mkdir(exist_ok=True)
 
@@ -41,14 +39,13 @@ from fp_match import (
     MATCH_THRESHOLD,
     MAX_LEARNED_TEMPLATES,
     RETRY_WINDOW_SEC,
+    closest_score,
     cosine_similarity,
     decide_access,
     encode_fingerprint_image,
     find_duplicate_owner,
     learning_decision,
     prepare_template,
-    match_pair,
-    match_score,
     pick_template_to_evict,
     retry_learnable,
 )
@@ -63,8 +60,11 @@ ENROLL_SESSION_TTL_MINUTES = 30
 CAPTURE_TTL_SEC = 600
 DEFAULT_ADMIN_USER = "admin"
 DEFAULT_ADMIN_PASS = "ChangeMe123"
-STATIC_DENIED_SUFFIX = {".db", ".key", ".pyc", ".py", ".zip"}
-STATIC_DENIED_PREFIX = {"backups", "sdk", "__pycache__", "new", ".venv", "venv"}
+# Через веб отдаём только страницы, стили, скрипты и картинки (белый список).
+# Чёрный список пропускал memory.md, backlog.md, README.md и т.п.
+STATIC_ALLOWED_EXT = {".html", ".css", ".js", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".webp"}
+STATIC_ALLOWED_DIRS = {"", "js", "images"}
+MAX_UPLOAD_MB = 10
 
 if FLASK_SECRET.exists():
     app.secret_key = FLASK_SECRET.read_bytes()
@@ -79,6 +79,7 @@ else:
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024   # больше — 413
 
 if API_KEY_PATH.exists():
     AGENT_API_KEY = API_KEY_PATH.read_text(encoding="utf-8").strip()
@@ -89,13 +90,6 @@ else:
         os.chmod(API_KEY_PATH, 0o600)
     except Exception:
         pass
-
-try:
-    import fingerprint_feature_extractor as ffe
-    FFE_AVAILABLE = True
-except ImportError:
-    FFE_AVAILABLE = False
-
 
 def _load_or_create_key() -> bytes:
     if KEY_PATH.exists():
@@ -127,13 +121,9 @@ def decrypt_data(token: str) -> str:
 
 
 def is_encrypted(token: str) -> bool:
-    if not token or len(token) < 50:
-        return False
-    try:
-        _FERNET.decrypt(token.encode("utf-8"))
-        return True
-    except Exception:
-        return False
+    """Токен Fernet всегда начинается с «gAAAAA» (версия 0x80 в base64), а открытый
+    вектор — с «[». Раньше проверяли расшифровкой: +2.7 с к каждому старту на 13 000 шаблонов."""
+    return bool(token) and token.startswith("gAAAAA")
 
 
 def count_admins(conn=None) -> int:
@@ -174,81 +164,89 @@ def load_image_from_request(file_storage) -> np.ndarray:
 
 _CAPTURES: dict[str, dict] = {}
 _CAP_LOCK = threading.Lock()
+# Сканер — одно устройство: одновременный второй захват не открыл бы его
+# и раньше тихо подменялся демо-картинкой
+_SCANNER_LOCK = threading.Lock()
 
 
-def _purge_captures():
+def _purge_captures_locked():
     now = time.time()
-    dead = [k for k, v in _CAPTURES.items() if now - v["ts"] > CAPTURE_TTL_SEC]
-    for k in dead:
-        rec = _CAPTURES.pop(k, None)
-        if rec:
-            try:
-                Path(rec["path"]).unlink(missing_ok=True)
-            except Exception:
-                pass
+    for k in [k for k, v in _CAPTURES.items() if now - v["ts"] > CAPTURE_TTL_SEC]:
+        rec = _CAPTURES.pop(k)
+        try:
+            Path(rec["path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def store_capture(img: np.ndarray, seed: int | None, source: str) -> str:
-    _purge_captures()
     cid = str(uuid.uuid4())
     path = str(TEMP_DIR / f"cap_{cid}.bmp")
     cv2.imwrite(path, img)
     with _CAP_LOCK:
+        _purge_captures_locked()
         _CAPTURES[cid] = {"path": path, "ts": time.time(), "seed": seed, "source": source}
     return cid
 
 
 def get_capture_record(cid: str) -> dict:
-    _purge_captures()
-    rec = _CAPTURES.get(cid)
+    with _CAP_LOCK:
+        _purge_captures_locked()
+        rec = _CAPTURES.get(cid)
     if not rec:
         raise ValueError("Скан не найден или истёк. Сделайте снимок заново.")
     return rec
 
 
 def load_fp_from_payload():
-    cid = None
+    """Скан из запроса: загруженный файл `image` или `capture_id` скана со сканера.
+
+    Путь к файлу на сервере (`image_path`) больше не принимается: через публичную
+    проверку доступа по нему можно было узнавать, какие файлы есть на сервере.
+    """
     if request.files.get("image"):
         return process_image_array(load_image_from_request(request.files["image"]))
-    if request.form.get("capture_id"):
-        cid = request.form.get("capture_id")
-    else:
-        data = request.json or {}
-        cid = data.get("capture_id")
-        path = data.get("image_path", "")
-        if path:
-            if not os.path.exists(path):
-                raise FileNotFoundError(f"Файл не найден: {path}")
-            return process_image_path(path)
+    cid = request.form.get("capture_id") or json_body().get("capture_id")
     if cid:
-        rec = get_capture_record(cid)
-        return process_image_path(rec["path"])
+        return process_image_path(get_capture_record(cid)["path"])
     raise ValueError("Нужен скан со сканера (capture_id) или файл image")
 
 
+def scanner_mode() -> str:
+    return os.environ.get("FP_MODE", "libzkfp").lower()
+
+
 def web_scan_image(reuse_capture_id: str | None = None):
-    seed = None
-    if reuse_capture_id and reuse_capture_id in _CAPTURES:
-        seed = _CAPTURES[reuse_capture_id].get("seed")
-    mode = os.environ.get("FP_MODE", "libzkfp")
-    last_err = "сканер недоступен"
+    """Один снимок со сканера. Демо-картинки — только при явном FP_MODE=mock.
+
+    Раньше при недоступном сканере регистрация молча шла по демо-сканам,
+    и человек получал в базе фальшивые шаблоны.
+    """
+    mode = scanner_mode()
+    from scanner import MockCapture, get_capture
+    if mode == "mock":
+        seed = None
+        if reuse_capture_id:
+            with _CAP_LOCK:
+                seed = (_CAPTURES.get(reuse_capture_id) or {}).get("seed")
+        if seed is None:
+            seed = secrets.randbelow(10_000_000) + 1
+        return MockCapture(seed=seed, size=(300, 375)).capture(), seed, "mock"
+    if not _SCANNER_LOCK.acquire(blocking=False):
+        raise ScannerBusy("Сканер занят другим снимком. Подождите и повторите.")
     try:
-        from scanner import get_capture
         cap = get_capture(mode, timeout_sec=float(os.environ.get("FP_TIMEOUT", "12")),
                           sensor_index=int(os.environ.get("FP_SENSOR_INDEX", "0")))
         with cap:
-            img = cap.capture()
-        return img, None, "scanner"
+            return cap.capture(), None, "scanner"
     except Exception as e:
-        last_err = str(e)
-    try:
-        from scanner import MockCapture
-        if seed is None:
-            seed = secrets.randbelow(10_000_000) + 1
-        img = MockCapture(seed=seed, size=(300, 375)).capture()
-        return img, seed, "mock"
-    except Exception as e:
-        raise RuntimeError(f"Сканер недоступен: {last_err}; mock: {e}")
+        raise RuntimeError(f"Сканер недоступен: {str(e).splitlines()[0]}") from e
+    finally:
+        _SCANNER_LOCK.release()
+
+
+class ScannerBusy(RuntimeError):
+    pass
 
 
 # RLock: вложенный get_db() в том же потоке не вешает сервер (обычный Lock — дедлок).
@@ -291,8 +289,8 @@ def get_db():
         conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=MEMORY")
-        conn.execute("PRAGMA synchronous=OFF")
+        # WAL + NORMAL: база переживает отключение питания (раньше MEMORY + OFF могли её испортить)
+        conn.execute("PRAGMA synchronous=NORMAL")
     except Exception:
         _DB_LOCK.release()
         raise
@@ -322,6 +320,22 @@ def release_thread_db() -> int:
 @app.teardown_request
 def _db_teardown(exc):
     release_thread_db()
+
+
+def _too_large():
+    return jsonify({"error": f"Файл слишком большой (больше {MAX_UPLOAD_MB} МБ)"}), 413
+
+
+@app.before_request
+def _limit_upload():
+    # До разбора запроса: иначе ошибку 413 перехватывали обработчики сканов и отдавали 400
+    if request.content_length and request.content_length > app.config["MAX_CONTENT_LENGTH"]:
+        return _too_large()
+
+
+@app.errorhandler(413)
+def _on_too_large(_e):
+    return _too_large()
 
 
 # Кэш расшифрованных и разобранных шаблонов: id -> (hash, user_id, vector, PreparedTemplate).
@@ -362,14 +376,30 @@ def load_gallery(c) -> list[tuple]:
 
 
 def warm_gallery():
-    """Расшифровать шаблоны заранее (при старте сервера), чтобы первый проход не ждал."""
+    """Расшифровать шаблоны заранее (при старте сервера), чтобы первый проход не ждал.
+
+    База занята только на чтение строк; расшифровка идёт уже без её блокировки
+    (раньше сервер не отвечал всё время прогрева — 7.8 с на 1000 человек).
+    """
     t = time.time()
     conn = get_db()
     try:
-        n = len(load_gallery(conn.cursor()))
+        c = conn.cursor()
+        c.execute("SELECT id, user_id, fingerprint_hash, feature_vector FROM fingerprints")
+        rows = [tuple(r) for r in c.fetchall()]
     finally:
         conn.close()
-    print(f"[gallery] Шаблонов в памяти: {n} ({time.time() - t:.1f} с)")
+    ready = {}
+    for tid, uid, h, enc in rows:
+        try:
+            vec = json.loads(decrypt_data(enc))
+        except Exception:
+            continue
+        ready[tid] = (h, int(uid), vec, prepare_template(vec))
+    with _GALLERY_LOCK:
+        for tid, v in ready.items():
+            _GALLERY.setdefault(tid, v)
+    print(f"[gallery] Шаблонов в памяти: {len(ready)} ({time.time() - t:.1f} с)")
 
 
 def duplicate_error(c, vec: list, exclude_user: int | None = None):
@@ -397,6 +427,7 @@ def _ensure_column(c, table, name, spec):
 def init_database():
     conn = get_db()
     c = conn.cursor()
+    c.execute("PRAGMA journal_mode=WAL")   # постоянная настройка файла базы
     c.execute("""CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
@@ -448,6 +479,12 @@ def init_database():
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)")
     except sqlite3.OperationalError:
         pass
+    # Индексы: без них «Пользователи» на 1000 человек открывались 2 минуты
+    c.execute("CREATE INDEX IF NOT EXISTS idx_fp_user ON fingerprints(user_id, source)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_time ON access_log(timestamp)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_status ON access_log(status)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_user ON access_log(user_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(timestamp)")
     conn.commit()
 
     # Первый admin создаётся, только если в базе нет ни одного администратора
@@ -549,14 +586,24 @@ def _agent_key_ok() -> bool:
 
 
 def current_actor() -> dict | None:
+    """Вошедший пользователь. Читается из базы один раз за запрос (раньше — 2–4 раза)."""
     uid = session.get("user_id")
     if not uid:
         return None
+    if "actor" in g and g.actor_uid == uid:
+        return g.actor
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT id, name, role, username, must_change_password FROM users WHERE id=?", (uid,))
     row = c.fetchone()
     conn.close()
-    return dict(row) if row else None
+    g.actor, g.actor_uid = (dict(row) if row else None), uid
+    return g.actor
+
+
+def json_body() -> dict:
+    """Тело запроса как JSON; при другом Content-Type — пустой dict, а не ошибка 415."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
 
 
 def actor_name() -> str:
@@ -616,20 +663,56 @@ def can_assign_role(role: str) -> bool:
     return u["role"] in PRIVILEGED_ROLES
 
 
+# Защита от подбора пароля: после LOGIN_MAX_FAILS ошибок подряд (логин + адрес)
+# вход блокируется на LOGIN_LOCK_SEC секунд
+LOGIN_MAX_FAILS = 5
+LOGIN_LOCK_SEC = 300
+_LOGIN_FAILS: dict[tuple, list] = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def _login_key(username: str) -> tuple:
+    return (username.lower(), request.remote_addr or "")
+
+
+def _login_locked_for(username: str) -> int:
+    with _LOGIN_LOCK:
+        rec = _LOGIN_FAILS.get(_login_key(username))
+        if rec and rec[0] >= LOGIN_MAX_FAILS:
+            left = int(rec[1] + LOGIN_LOCK_SEC - time.time())
+            if left > 0:
+                return left
+            _LOGIN_FAILS.pop(_login_key(username), None)
+    return 0
+
+
+def _login_failed(username: str):
+    with _LOGIN_LOCK:
+        rec = _LOGIN_FAILS.setdefault(_login_key(username), [0, 0.0])
+        rec[0] += 1
+        rec[1] = time.time()
+
+
 @app.route("/api/auth/login", methods=["POST"])
 def api_login():
-    d = request.json or {}
+    d = json_body()
     username = (d.get("username") or "").strip()
     password = d.get("password") or ""
     if not username or not password:
         return _deny("Укажите логин и пароль", 400)
+    left = _login_locked_for(username)
+    if left:
+        return _deny(f"Слишком много неудачных попыток. Повторите через {left // 60 + 1} мин.", 429)
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT * FROM users WHERE username=?", (username,))
     row = c.fetchone()
     conn.close()
     if not row or not row["password_hash"] or not check_password_hash(row["password_hash"], password):
+        _login_failed(username)
         audit("login_fail", actor=username)
         return _deny("Неверный логин или пароль", 401)
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(_login_key(username), None)
     if row["role"] not in PRIVILEGED_ROLES:
         return _deny("У этой учётной записи нет доступа к панели", 403)
     session.clear()
@@ -676,7 +759,7 @@ def api_change_password():
     u = current_actor()
     if not u:
         return _deny("Нужна авторизация", 401)
-    d = request.json or {}
+    d = json_body()
     old = d.get("old_password") or ""
     new = d.get("new_password") or ""
     if len(new) < 8:
@@ -696,7 +779,7 @@ def api_change_password():
 
 @app.route("/api/scanner/capture", methods=["POST"])
 def api_scanner_capture():
-    data = request.json or {}
+    data = json_body()
     purpose = data.get("purpose", "auth")
     if purpose != "auth":
         err = require_privileged()
@@ -708,6 +791,8 @@ def api_scanner_capture():
     reuse = data.get("reuse_capture_id")
     try:
         img, seed, source = web_scan_image(reuse)
+    except ScannerBusy as e:
+        return jsonify({"error": str(e)}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 503
     cid = store_capture(img, seed, source)
@@ -721,7 +806,7 @@ def api_scanner_capture():
         "width": int(img.shape[1]),
         "height": int(img.shape[0]),
         "preview": preview,
-        "message": "Скан получен" + (" (демо-режим без USB-сканера)" if source == "mock" else ""),
+        "message": "Скан получен" + (" (ДЕМО-режим FP_MODE=mock, не настоящий палец)" if source == "mock" else ""),
     })
 
 
@@ -740,6 +825,9 @@ def _inclusive_end(value: str) -> str:
 
 @app.route("/api/logs")
 def get_logs():
+    err = require_privileged()
+    if err:
+        return err
     search    = request.args.get("search", "").strip()
     date_from = request.args.get("from", "")
     date_to   = request.args.get("to", "")
@@ -765,7 +853,7 @@ def get_audit():
     err = require_privileged()
     if err:
         return err
-    limit = min(int(request.args.get("limit", 100)), 500)
+    limit = max(1, min(request.args.get("limit", 100, type=int) or 100, 500))
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT ?", (limit,))
     rows = [dict(r) for r in c.fetchall()]
@@ -782,10 +870,13 @@ def get_users():
     c.execute("""
         SELECT u.id, u.name, u.role, u.department, u.email, u.phone, u.address, u.created_at,
                u.username,
-               (SELECT COUNT(*) FROM fingerprints f WHERE f.user_id = u.id) AS fp_count,
-               (SELECT COUNT(*) FROM fingerprints f
-                 WHERE f.user_id = u.id AND f.source = 'learned') AS learned_count
-        FROM users u ORDER BY u.name""")
+               COALESCE(f.fp_count, 0) AS fp_count,
+               COALESCE(f.learned_count, 0) AS learned_count
+        FROM users u
+        LEFT JOIN (SELECT user_id, COUNT(*) AS fp_count,
+                          SUM(source = 'learned') AS learned_count
+                   FROM fingerprints GROUP BY user_id) f ON f.user_id = u.id
+        ORDER BY u.name""")
     rows = [dict(r) for r in c.fetchall()]
     conn.close()
     return jsonify(rows)
@@ -793,6 +884,9 @@ def get_users():
 
 @app.route("/api/users/<int:uid>", methods=["GET"])
 def get_user(uid):
+    err = require_privileged()
+    if err:
+        return err
     conn = get_db(); c = conn.cursor()
     c.execute("SELECT id, name, role, department, email, phone, address, created_at, username FROM users WHERE id=?", (uid,))
     row = c.fetchone()
@@ -812,29 +906,51 @@ def update_user(uid):
     err = require_privileged()
     if err:
         return err
-    d = request.json or {}
-    role = d.get("role")
-    if role and role not in ROLES:
-        return jsonify({"error": f"Роль должна быть одной из: {', '.join(ROLES)}"}), 400
-    if role and not can_assign_role(role):
-        return _deny("Назначать администратора/оператора может только администратор")
+    d = json_body()
     actor = current_actor()   # до get_db(): current_actor сам открывает базу
     conn = get_db(); c = conn.cursor()
-    c.execute("SELECT role FROM users WHERE id=?", (uid,))
+    c.execute("SELECT * FROM users WHERE id=?", (uid,))
     existing = c.fetchone()
     if not existing:
         conn.close()
         return jsonify({"error": "Не найден"}), 404
     if actor and actor["role"] != "admin" and existing["role"] in PRIVILEGED_ROLES:
         conn.close()
-        return _deny("Оператор не может менять учётные записи администраторов")
+        return _deny("Оператор не может менять учётные записи администраторов и операторов")
+
+    # Частичное обновление: чего нет в запросе — остаётся как было (раньше обнулялось)
+    fields = {k: existing[k] for k in ("name", "role", "department", "email", "phone", "address")}
+    for k in fields:
+        if k in d and d[k] is not None:
+            fields[k] = str(d[k]).strip() if k == "name" else d[k]
+    if not fields["name"]:
+        conn.close()
+        return jsonify({"error": "ФИО обязательно"}), 400
+    role, old_role = fields["role"], existing["role"]
+    if role not in ROLES:
+        conn.close()
+        return jsonify({"error": f"Роль должна быть одной из: {', '.join(ROLES)}"}), 400
+    if role != old_role:
+        # Лимит админов проверяем только при смене роли (раньше мешал править анкету админа)
+        if not can_assign_role(role):
+            conn.close()
+            if role == "admin":
+                return _deny(f"В системе уже {MAX_ADMINS} администратора")
+            return _deny("Назначать администратора/оператора может только администратор")
+        if old_role == "admin" and count_admins(conn) <= 1:
+            conn.close()
+            return _deny("Нельзя понизить последнего администратора — иначе в панель никто не войдёт")
+        if role in PRIVILEGED_ROLES and not existing["username"]:
+            conn.close()
+            return jsonify({"error": "У этого человека нет логина для панели. Оператора или "
+                                     "администратора создайте через регистрацию (с логином и паролем)."}), 400
     c.execute(
         "UPDATE users SET name=?,role=?,department=?,email=?,phone=?,address=? WHERE id=?",
-        (d.get("name"), d.get("role"), d.get("department"),
-         d.get("email"), d.get("phone"), d.get("address"), uid)
+        (fields["name"], role, fields["department"], fields["email"], fields["phone"],
+         fields["address"], uid),
     )
     conn.commit(); conn.close()
-    audit("user_update", actor=actor_name(), target_id=uid, details=d.get("name", ""))
+    audit("user_update", actor=actor_name(), target_id=uid, details=fields["name"])
     return jsonify({"status": "ok"})
 
 
@@ -893,11 +1009,6 @@ def enroll_start():
         return jsonify({"error": str(e)}), 400
 
     conn = get_db(); c = conn.cursor()
-    # Грубый дубликат по hash (точный матч — на authenticate с новым кодером)
-    c.execute("SELECT user_id FROM fingerprints WHERE fingerprint_hash=?", (fp["hash"],))
-    if c.fetchone():
-        conn.close()
-        return jsonify({"error": "Этот отпечаток уже зарегистрирован в системе"}), 409
     # Похожий палец уже есть у другого человека — регистрировать нельзя
     dup = duplicate_error(c, fp["feature_vector"])
     if dup:
@@ -935,7 +1046,7 @@ def enroll_verify():
     err = require_privileged()
     if err:
         return err
-    session_id = request.form.get("session_id") or (request.json or {}).get("session_id")
+    session_id = request.form.get("session_id") or json_body().get("session_id")
     if not session_id:
         return jsonify({"error": "Нужен session_id"}), 400
     try:
@@ -1037,7 +1148,7 @@ def enroll_confirm():
             if request.files.get("image") or request.form.get("capture_id"):
                 fp2 = load_fp_from_payload()
         else:
-            data = request.json or {}
+            data = json_body()
             session_id = data.get("session_id")
             user_data = {
                 "name":       (data.get("name") or "").strip(),
@@ -1049,7 +1160,7 @@ def enroll_confirm():
                 "username":   (data.get("username") or "").strip(),
                 "password":   data.get("password") or "",
             }
-            if data.get("capture_id") or data.get("image_path"):
+            if data.get("capture_id"):
                 fp2 = load_fp_from_payload()
     except Exception as e:
         return jsonify({"error": str(e)}), 400
@@ -1184,7 +1295,7 @@ def enroll_cancel():
     err = require_privileged()
     if err:
         return err
-    data = request.json or {}
+    data = json_body()
     session_id = data.get("session_id")
     if session_id:
         conn = get_db(); c = conn.cursor()
@@ -1211,12 +1322,16 @@ def add_fingerprint_to_user(uid):
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 
+    actor = current_actor()
     conn = get_db(); c = conn.cursor()
-    c.execute("SELECT id, name FROM users WHERE id=?", (uid,))
+    c.execute("SELECT id, name, role FROM users WHERE id=?", (uid,))
     user = c.fetchone()
     if not user:
         conn.close()
         return jsonify({"error": "Пользователь не найден"}), 404
+    if actor and actor["role"] != "admin" and user["role"] in PRIVILEGED_ROLES:
+        conn.close()
+        return _deny("Оператор не может менять отпечаток администратора или оператора")
     dup = duplicate_error(c, fp["feature_vector"], exclude_user=uid)
     if dup:
         conn.close()
@@ -1300,7 +1415,16 @@ def reset_learned(uid):
     err = require_privileged()
     if err:
         return err
+    actor = current_actor()
     conn = get_db(); c = conn.cursor()
+    c.execute("SELECT role FROM users WHERE id=?", (uid,))
+    target = c.fetchone()
+    if not target:
+        conn.close()
+        return jsonify({"error": "Не найден"}), 404
+    if actor and actor["role"] != "admin" and target["role"] in PRIVILEGED_ROLES:
+        conn.close()
+        return _deny("Оператор не может менять обучение администратора или оператора")
     c.execute("DELETE FROM fingerprints WHERE user_id=? AND source='learned'", (uid,))
     deleted = c.rowcount
     conn.commit(); conn.close()
@@ -1362,28 +1486,22 @@ def _store_learned(c, uid: int, vec: list, now: str) -> int:
     return evicted
 
 
-def _self_learn(c, probe: list, decision: dict, user_templates: list[list], now: str) -> dict:
-    """Дообучение базы после успешного прохода. Возвращает сводку для журнала."""
-    uid = decision["user_id"]
-    info = {"added": 0, "evicted": 0}
+def _plan_self_learn(probe: list, decision: dict, user_templates: list) -> list[list]:
+    """Какие сканы добавить к шаблонам после успешного прохода (без обращения к базе)."""
+    plan: list[list] = []
     known = list(user_templates)
-
     if learning_decision(probe, known, decision)["learn"]:
-        info["evicted"] += _store_learned(c, uid, probe, now)
-        info["added"] += 1
+        plan.append(probe)
         known.append(probe)
-
     # Неудачные попытки этого же человека за последнюю минуту
-    for d in _pop_retry_candidates(uid):
+    for d in _pop_retry_candidates(decision["user_id"]):
         if not retry_learnable(d["vec"], d["score"], probe):
             continue
-        closest = max((match_pair(d["vec"], t)["score"] for t in known), default=0.0)
-        if closest >= LEARN_DUP_SCORE:
+        if closest_score(d["vec"], known) >= LEARN_DUP_SCORE:
             continue
-        info["evicted"] += _store_learned(c, uid, d["vec"], now)
-        info["added"] += 1
+        plan.append(d["vec"])
         known.append(d["vec"])
-    return info
+    return plan
 
 
 @app.route("/api/fingerprint/authenticate", methods=["POST"])
@@ -1406,30 +1524,52 @@ def api_authenticate():
 
 
 def authenticate_features(fp: dict) -> dict:
-    """Проверка доступа + журнал + самообучение. Общая для API и автономного сканера."""
-    conn = get_db(); c = conn.cursor()
-    gallery = load_gallery(c)
-    decision = decide_access(fp["feature_vector"], gallery)
+    """Проверка доступа + журнал + самообучение. Общая для API и автономного сканера.
+
+    База блокируется только на чтение шаблонов и на запись результата; само сравнение
+    (самая долгая часть) идёт без блокировки — параллельные запросы не ждут.
+    """
+    probe = fp["feature_vector"]
+    conn = get_db()
+    try:
+        gallery = load_gallery(conn.cursor())
+    finally:
+        conn.close()
+    decision = decide_access(probe, gallery)
+
+    learn_plan = None
+    if decision["access"] and SELF_LEARN:
+        user_tpls = [g[3] for g in gallery if g[0] == decision["user_id"]]
+        learn_plan = _plan_self_learn(probe, decision, user_tpls)
+
     now = datetime.now().isoformat()
     learn_info = None
+    conn = get_db(); c = conn.cursor()
+    u = None
+    if decision["access"]:
+        c.execute("SELECT name, role, department FROM users WHERE id=?", (decision["user_id"],))
+        u = c.fetchone()
+        if u is None:   # человека удалили, пока шло сравнение
+            decision = {**decision, "access": False, "user_id": None,
+                        "error": "Пользователь удалён", "reason": "deleted"}
     if decision["access"]:
         uid = decision["user_id"]
         # Какой шаблон «пропустил» человека — нужно для вытеснения бесполезных
         if decision.get("template_id"):
             c.execute("UPDATE fingerprints SET hits=COALESCE(hits,0)+1, last_matched=? WHERE id=?",
                       (now, decision["template_id"]))
-        if SELF_LEARN:
-            user_tpls = [g[1] for g in gallery if g[0] == uid]
-            learn_info = _self_learn(c, fp["feature_vector"], decision, user_tpls, now)
-        c.execute("SELECT name, role, department FROM users WHERE id=?", (uid,))
-        u = c.fetchone()
+        if learn_plan is not None:
+            learn_info = {"added": 0, "evicted": 0}
+            for vec in learn_plan:
+                learn_info["evicted"] += _store_learned(c, uid, vec, now)
+                learn_info["added"] += 1
         status = "ACCESS_GRANTED"
         result = {
             "access": True,
             "user_id": uid,
-            "name": u["name"] if u else "?",
-            "role": u["role"] if u else "",
-            "department": u["department"] if u else "",
+            "name": u["name"],
+            "role": u["role"],
+            "department": u["department"],
             "similarity": round(decision["score"], 3),
             "block": round(decision["block"], 3),
             "points": round(decision["points"], 3),
@@ -1454,7 +1594,7 @@ def authenticate_features(fp: dict) -> dict:
         }
         details = result["error"]
         if SELF_LEARN:
-            _remember_deny(fp["feature_vector"], decision)
+            _remember_deny(probe, decision)
 
     c.execute(
         "INSERT INTO access_log (user_id,status,timestamp,details) VALUES (?,?,?,?)",
@@ -1641,12 +1781,17 @@ def autoscan_stop():
 
 @app.route("/api/stats")
 def get_stats():
+    err = require_privileged()
+    if err:
+        return err
     conn = get_db(); c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM users");          total   = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM access_log WHERE status='ACCESS_GRANTED'"); granted = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM access_log WHERE status='ACCESS_DENIED'");  denied  = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM fingerprints");   fp_cnt  = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM fingerprints WHERE source='learned'"); learned = c.fetchone()[0]
+    c.execute("""SELECT
+        (SELECT COUNT(*) FROM users),
+        (SELECT COUNT(*) FROM access_log WHERE status='ACCESS_GRANTED'),
+        (SELECT COUNT(*) FROM access_log WHERE status='ACCESS_DENIED'),
+        (SELECT COUNT(*) FROM fingerprints),
+        (SELECT COUNT(*) FROM fingerprints WHERE source='learned')""")
+    total, granted, denied, fp_cnt, learned = c.fetchone()
     conn.close()
     return jsonify({"total_users": total, "granted": granted, "denied": denied,
                     "fingerprints": fp_cnt, "learned": learned, "self_learn": SELF_LEARN})
@@ -1703,7 +1848,7 @@ def api_new_database():
     err = require_admin()
     if err:
         return err
-    if not (request.json or {}).get("confirm"):
+    if not json_body().get("confirm"):
         return _deny("Нужно подтверждение", 400)
     actor = current_actor()
     who = actor_name()
@@ -1750,10 +1895,9 @@ def serve_index():
 @app.route("/<path:filename>")
 def serve_static(filename):
     low = filename.replace("\\", "/").lower()
-    if any(low.endswith(s) for s in STATIC_DENIED_SUFFIX):
-        return jsonify({"error": "forbidden"}), 403
-    first = low.split("/")[0]
-    if first in STATIC_DENIED_PREFIX or low.startswith("."):
+    folder, _, name = low.rpartition("/")
+    if (folder not in STATIC_ALLOWED_DIRS or name.startswith(".")
+            or Path(name).suffix not in STATIC_ALLOWED_EXT):
         return jsonify({"error": "forbidden"}), 403
     return send_from_directory(BASE_DIR, filename)
 
@@ -1775,4 +1919,10 @@ if __name__ == "__main__":
             print("  Автономный режим сканера: включён (восстановлен после перезапуска)\n")
         except Exception as e:
             print(f"  Автономный режим не запущен: {e}\n")
-    app.run(debug=False, port=port, host="0.0.0.0")
+    try:
+        from waitress import serve   # production-сервер: устойчивее встроенного dev-сервера Flask
+        print(f"  Сервер: waitress, порт {port}")
+        serve(app, host="0.0.0.0", port=port, threads=8)
+    except ImportError:
+        print("  [!] waitress не установлен (pip install -r requirements.txt) — запускаю dev-сервер Flask")
+        app.run(debug=False, port=port, host="0.0.0.0", threaded=True)

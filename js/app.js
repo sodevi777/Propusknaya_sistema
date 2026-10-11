@@ -20,9 +20,17 @@ async function api(path, opts = {}) {
   return { ok: r.ok, status: r.status, data };
 }
 
-async function currentUser() {
-  const { data } = await api("/auth/me");
-  return data.user || null;
+// Один запрос /auth/me на страницу (раньше requireStaff и setupNav спрашивали дважды)
+let _mePromise = null;
+function currentUser() {
+  if (!_mePromise) _mePromise = api("/auth/me").then(({ data }) => data.user || null);
+  return _mePromise;
+}
+
+// Куда вернуться после входа: только наши страницы. Иначе ссылка вида
+// login.html?next=javascript:... выполняла бы чужой код, а next=https://... уводила бы на чужой сайт
+function safeNext(value, fallback = "register.html") {
+  return /^[a-z]+\.html$/.test(value || "") ? value : fallback;
 }
 
 async function requireStaff(redirectLogin = true) {
@@ -36,7 +44,8 @@ async function requireStaff(redirectLogin = true) {
     return null;
   }
   if (u.role !== "admin" && u.role !== "operator") {
-    if (redirectLogin) location.href = "index.html";
+    // На вход, а не в архив: архив тоже только для персонала — иначе бесконечная переадресация
+    if (redirectLogin) location.href = "login.html";
     return null;
   }
   return u;

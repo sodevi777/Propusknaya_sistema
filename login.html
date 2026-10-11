@@ -100,8 +100,7 @@ document.getElementById("login-form").addEventListener("submit", async e => {
     show("change-res", "info", "Задайте свой пароль.");
     return;
   }
-  const next = new URLSearchParams(location.search).get("next") || "register.html";
-  location.href = next;
+  location.href = safeNext(new URLSearchParams(location.search).get("next"));
 });
 
 document.getElementById("change-form").addEventListener("submit", async e => {
@@ -118,7 +117,7 @@ document.getElementById("change-form").addEventListener("submit", async e => {
     })
   });
   if (!ok) { show("change-res", "error", data.error || "Не удалось сменить пароль"); return; }
-  location.href = "register.html";
+  location.href = safeNext(new URLSearchParams(location.search).get("next"));
 });
 
 boot();

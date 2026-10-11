@@ -102,6 +102,26 @@ def _libzkfp_candidate_paths(explicit: str | None = None) -> list[str]:
     return uniq
 
 
+_DLL_DIRS: dict[str, object] = {}
+
+
+def _add_dll_dir(dll_dir: str) -> None:
+    """Каталог DLL — в PATH и в список поиска DLL, но только один раз за процесс."""
+    key = os.path.normcase(dll_dir)
+    if key in _DLL_DIRS:
+        return
+    parts = os.environ.get("PATH", "").split(os.pathsep)
+    if key not in (os.path.normcase(x) for x in parts):
+        os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
+    handle = None
+    if hasattr(os, "add_dll_directory"):
+        try:
+            handle = os.add_dll_directory(dll_dir)   # держим ссылку, иначе каталог уберут
+        except Exception:
+            pass
+    _DLL_DIRS[key] = handle
+
+
 class LibZKFPCapture(FingerprintCapture):
     """Захват через libzkfp.dll (ZKFPM_*) — основной путь для ZK9500 на Windows."""
 
@@ -124,16 +144,11 @@ class LibZKFPCapture(FingerprintCapture):
             tried.append(f"{'✓' if exists else '·'} {p}")
             if not exists:
                 continue
-            # Зависимые DLL часто лежат рядом — добавим каталог в PATH
+            # Зависимые DLL часто лежат рядом — добавим каталог в PATH (один раз:
+            # раньше PATH удлинялся при каждом скане)
             dll_dir = str(Path(p).resolve().parent)
-            os.environ["PATH"] = dll_dir + os.pathsep + os.environ.get("PATH", "")
+            _add_dll_dir(dll_dir)
             try:
-                # На Python 3.8+ можно явно указать каталог зависимостей
-                if hasattr(os, "add_dll_directory"):
-                    try:
-                        os.add_dll_directory(dll_dir)
-                    except Exception:
-                        pass
                 self._dll = ctypes.WinDLL(p)
                 self._dll_path = p
                 break

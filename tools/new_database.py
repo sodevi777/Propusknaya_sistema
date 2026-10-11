@@ -20,7 +20,23 @@ DB = ROOT / "fingerprints.db"
 BACKUPS = ROOT / "backups"
 
 
+def server_running() -> bool:
+    """Отвечает ли сервер. Проверка «файл занят» не работает: сервер открывает базу
+    только на время запроса, и скрипт молча оставлял его с пустой базой без таблиц."""
+    import urllib.request
+    port = os.environ.get("PORT", "8080")
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
 def main() -> int:
+    if server_running():
+        print("Сервер запущен — остановите его (Ctrl+C в окне python app.py) и повторите.")
+        print("Или создайте новую базу из браузера: «Пользователи» → «Новая база» (администратор).")
+        return 1
     BACKUPS.mkdir(exist_ok=True)
     if DB.exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")

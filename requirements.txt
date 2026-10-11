@@ -1,7 +1,6 @@
 flask
-flask-cors
 opencv-python-headless
 numpy
 cryptography
 requests
-
+waitress
