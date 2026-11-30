@@ -123,11 +123,6 @@
 let sessionId = null, lastCap = null, verified = false, samplesDone = 0, samplesNeed = 3;
 const logItems = [];
 
-function show(id, type, text) {
-  const el = document.getElementById(id);
-  el.className = "result " + type;
-  el.textContent = text;
-}
 function addLog(text, ok) {
   logItems.unshift({ text, ok, time: new Date().toLocaleTimeString("ru-RU") });
   document.getElementById("log-list").innerHTML = logItems.slice(0, 12).map(i =>
@@ -199,42 +194,57 @@ function addPreview(src) {
 
 document.getElementById("btn-scan").onclick = async () => {
   if (!document.getElementById("reg-name").value.trim()) {
-    show("res-enroll", "error", "Сначала укажите ФИО");
+    showResult("res-enroll", "error", "Сначала укажите ФИО");
     return;
   }
-  show("res-enroll", "loading", "Приложите палец к сканеру…");
+  const btn = document.getElementById("btn-scan");
+  btn.disabled = true;
+  showResult("res-enroll", "loading", "Приложите палец к сканеру…");
   try {
     const d = await scan("enroll", lastCap);
-    lastCap = d.capture_id;
-    addPreview(d.preview);
     const fd = new FormData();
     fd.append("capture_id", d.capture_id);
     if (!sessionId) {
       const r = await api("/fingerprint/enroll/start", { method: "POST", body: fd });
       if (!r.ok) throw new Error(r.data.error || "Ошибка первого скана");
+      lastCap = d.capture_id;
+      if (d.preview) addPreview(d.preview);
       sessionId = r.data.session_id;
       samplesDone = r.data.samples_done || 1;
       samplesNeed = r.data.samples_needed || 3;
       verified = false;
       setStep(1);
-      show("res-enroll", "success", r.data.message);
+      showResult("res-enroll", "success", r.data.message);
       addLog(r.data.message, true);
     } else {
       fd.append("session_id", sessionId);
       const r = await api("/fingerprint/enroll/verify", { method: "POST", body: fd });
-      if (!r.ok) throw new Error(r.data.error || "Не совпало");
+      if (!r.ok) {
+        if (r.status === 404) {
+          sessionId = lastCap = null;
+          verified = false;
+          samplesDone = 0;
+          document.getElementById("scan-previews").innerHTML = "";
+          setStep(0);
+        }
+        throw new Error(r.data.error || "Не совпало");
+      }
+      lastCap = d.capture_id;
+      if (d.preview) addPreview(d.preview);
       samplesDone = r.data.samples_done || samplesDone + 1;
       samplesNeed = r.data.samples_needed || samplesNeed;
       verified = !!r.data.complete;
-      show("res-enroll", "success", r.data.message + (r.data.similarity != null ? ` (сходство ${r.data.similarity})` : ""));
+      showResult("res-enroll", "success", r.data.message + (r.data.similarity != null ? ` (сходство ${r.data.similarity})` : ""));
       addLog(r.data.message, true);
       if (verified) setStep(2);
     }
+  } catch (e) {
+    showResult("res-enroll", "error", e.message);
+    addLog(e.message, false);
+  } finally {
     updateScanCount();
     updateConfirm();
-  } catch (e) {
-    show("res-enroll", "error", e.message);
-    addLog(e.message, false);
+    if (asRunning) btn.disabled = true;
   }
 };
 
@@ -245,9 +255,11 @@ document.getElementById("btn-confirm").onclick = async () => {
   if (role === "admin") {
     const pwd = document.getElementById("reg-password").value;
     const un = document.getElementById("reg-username").value.trim();
-    if (!un) { show("res-enroll", "error", "Для администратора укажите логин"); return; }
-    if (!pwd || pwd.length < 8) { show("res-enroll", "error", "Для администратора пароль не короче 8 символов"); return; }
+    if (!un) { showResult("res-enroll", "error", "Для администратора укажите логин"); return; }
+    if (!pwd || pwd.length < 8) { showResult("res-enroll", "error", "Для администратора пароль не короче 8 символов"); return; }
   }
+  const btn = document.getElementById("btn-confirm");
+  btn.disabled = true;
   const fd = new FormData();
   fd.append("session_id", sessionId);
   fd.append("name", name);
@@ -257,20 +269,29 @@ document.getElementById("btn-confirm").onclick = async () => {
   fd.append("phone", document.getElementById("reg-phone").value);
   fd.append("username", document.getElementById("reg-username").value);
   fd.append("password", document.getElementById("reg-password").value);
-  show("res-enroll", "loading", "Сохранение…");
-  const r = await api("/fingerprint/enroll/confirm", { method: "POST", body: fd });
-  if (!r.ok) {
-    show("res-enroll", "error", r.data.error || "Ошибка");
-    addLog(r.data.error || "Ошибка", false);
-    return;
+  showResult("res-enroll", "loading", "Сохранение…");
+  try {
+    const r = await api("/fingerprint/enroll/confirm", { method: "POST", body: fd });
+    if (!r.ok) {
+      showResult("res-enroll", "error", r.data.error || "Ошибка");
+      addLog(r.data.error || "Ошибка", false);
+      updateConfirm();
+      return;
+    }
+    sessionId = lastCap = null;
+    verified = false;
+    samplesDone = 0;
+    setStep(3);
+    let msg = r.data.message || ("Зарегистрирован: " + r.data.name);
+    if (r.data.temp_password) msg += " Временный пароль: " + r.data.temp_password;
+    showResult("res-enroll", "success", msg);
+    addLog("Зарегистрирован: " + r.data.name, true);
+    updateConfirm();
+    if (role === "admin") await loadRoles();
+  } catch (e) {
+    showResult("res-enroll", "error", e.message || "Ошибка");
+    updateConfirm();
   }
-  setStep(3);
-  let msg = r.data.message || ("Зарегистрирован: " + r.data.name);
-  if (r.data.temp_password) msg += " Временный пароль: " + r.data.temp_password;
-  show("res-enroll", "success", msg);
-  addLog("Зарегистрирован: " + r.data.name, true);
-  document.getElementById("btn-confirm").disabled = true;
-  await loadRoles();
 };
 
 document.getElementById("btn-reset").onclick = async () => {
@@ -284,34 +305,54 @@ document.getElementById("btn-reset").onclick = async () => {
   sessionId = lastCap = null; verified = false; samplesDone = 0;
   document.getElementById("scan-previews").innerHTML = "";
   updateScanCount();
+  if (asRunning) document.getElementById("btn-scan").disabled = true;
   document.getElementById("btn-confirm").disabled = true;
   setStep(0);
-  show("res-enroll", "info", "Форма сброшена");
+  showResult("res-enroll", "info", "Форма сброшена");
 };
 
 document.getElementById("btn-auth").onclick = async () => {
-  show("res-auth", "loading", "Приложите палец…");
+  const btn = document.getElementById("btn-auth");
+  btn.disabled = true;
+  showResult("res-auth", "loading", "Приложите палец…");
   try {
     const d = await scan("auth");
-    document.getElementById("prev-auth").innerHTML = `<img src="${d.preview}" alt="auth">`;
+    const prev = document.getElementById("prev-auth");
+    prev.textContent = "";
+    if (d.preview) {
+      const img = document.createElement("img");
+      img.src = d.preview;
+      img.alt = "auth";
+      prev.appendChild(img);
+    }
     const fd = new FormData();
     fd.append("capture_id", d.capture_id);
     const r = await api("/fingerprint/authenticate", { method: "POST", body: fd });
     if (r.ok && r.data.access) {
-      show("res-auth", "success", `Доступ разрешён — ${r.data.name} (${ROLE_LABEL[r.data.role] || r.data.role}), сходство ${r.data.similarity}`);
+      showResult("res-auth", "success", `Доступ разрешён — ${r.data.name} (${ROLE_LABEL[r.data.role] || r.data.role}), сходство ${r.data.similarity}`);
       addLog("Доступ: " + r.data.name, true);
     } else {
       const err = r.data.error || `Доступ запрещён (сходство ${r.data.similarity ?? 0})`;
-      show("res-auth", "error", err);
+      showResult("res-auth", "error", err);
       addLog(err, false);
     }
   } catch (e) {
-    show("res-auth", "error", e.message);
+    showResult("res-auth", "error", e.message);
+  } finally {
+    if (!asRunning) btn.disabled = false;
   }
 };
 
 // --- Автономный режим сканера ---
-let asRunning = false, asTimer = null;
+let asRunning = false, asTimer = null, asPolling = false;
+
+function scheduleAutoscanPoll() {
+  clearTimeout(asTimer);
+  asTimer = null;
+  if (asRunning && !document.hidden) {
+    asTimer = setTimeout(pollAutoscan, 2000);
+  }
+}
 
 function renderAutoscan(s) {
   asRunning = !!s.running;
@@ -337,12 +378,28 @@ function renderAutoscan(s) {
     if (asRunning) b.disabled = true; else if (id === "btn-auth") b.disabled = false;
   });
   if (!asRunning) updateScanCount();
+  scheduleAutoscanPoll();
 }
 
 async function pollAutoscan() {
-  const { ok, data } = await api("/autoscan/status");
-  if (ok) renderAutoscan(data);
+  if (asPolling) return;
+  asPolling = true;
+  try {
+    const { ok, data } = await api("/autoscan/status");
+    if (ok) renderAutoscan(data);
+  } finally {
+    asPolling = false;
+  }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && asRunning) {
+    pollAutoscan();
+  } else if (document.hidden) {
+    clearTimeout(asTimer);
+    asTimer = null;
+  }
+});
 
 document.getElementById("btn-autoscan").onclick = async () => {
   const btn = document.getElementById("btn-autoscan");
@@ -352,8 +409,10 @@ document.getElementById("btn-autoscan").onclick = async () => {
   if (!ok) {
     btn.disabled = false;
     alert(data.error || "Ошибка");
+    pollAutoscan();
+    return;
   }
-  pollAutoscan();
+  renderAutoscan(data);
 };
 
 (async () => {
@@ -366,7 +425,6 @@ document.getElementById("btn-autoscan").onclick = async () => {
   }
   document.getElementById("autoscan-card").hidden = false;
   pollAutoscan();
-  asTimer = setInterval(pollAutoscan, 2000);
   await loadRoles();
   updateScanCount();
   setStep(0);

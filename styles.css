@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Geologica:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+/* Системные шрифты без блокирующей загрузки по сети */
 
 :root {
   --bg:        #f4f5f7;
@@ -17,7 +17,7 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 body {
-  font-family: 'Geologica', sans-serif;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
   min-height: 100vh;
@@ -144,7 +144,7 @@ nav {
 .date-inputs { display: flex; gap: 8px; flex-direction: column; }
 .date-inputs input {
   flex: 1; padding: 8px 10px; border: 1.5px solid var(--border);
-  border-radius: 8px; font-family: 'JetBrains Mono', monospace;
+  border-radius: 8px; font-family:   ui-monospace, Consolas, 'Cascadia Mono', monospace;
   font-size: 12px; color: var(--text); background: var(--bg); outline: none;
 }
 .btn-filter {
@@ -176,7 +176,7 @@ nav {
   flex: 1; background: var(--surface); border: 1px solid var(--border);
   border-radius: 10px; padding: 14px 12px; text-align: center; box-shadow: var(--shadow);
 }
-.stat-num { font-size: 24px; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+.stat-num { font-size: 24px; font-weight: 600; font-family:   ui-monospace, Consolas, 'Cascadia Mono', monospace; }
 .stat-label { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .stat.granted .stat-num { color: var(--granted); }
 .stat.denied .stat-num { color: var(--denied); }
@@ -201,7 +201,7 @@ tbody tr:nth-child(even) { background: var(--row-alt); }
 tbody tr:hover { background: #eef0f5; }
 tbody tr.selected { background: #fdf0ef !important; }
 td { padding: 12px 16px; font-size: 13.5px; }
-.td-time { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--muted); }
+.td-time { font-family:   ui-monospace, Consolas, 'Cascadia Mono', monospace; font-size: 12px; color: var(--muted); }
 .td-empty, .loading { text-align: center; color: var(--muted); padding: 40px; font-size: 14px; }
 
 .badge {
@@ -274,7 +274,7 @@ td { padding: 12px 16px; font-size: 13.5px; }
 .log-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
 .log-item { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); font-size: 13px; }
 .log-name { font-weight: 500; flex: 1; }
-.log-time { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--muted); }
+.log-time { font-family:   ui-monospace, Consolas, 'Cascadia Mono', monospace; font-size: 11px; color: var(--muted); }
 .log-empty { color: var(--muted); text-align: center; padding: 24px; font-size: 14px; }
 
 .auth-wrap { min-height: calc(100vh - 100px); display: flex; align-items: center; justify-content: center; padding: 32px 16px; }
@@ -283,7 +283,7 @@ td { padding: 12px 16px; font-size: 13.5px; }
 
 .page-enroll { max-width: 920px; margin: 0 auto; padding: 28px 20px 48px; display: flex; flex-direction: column; gap: 20px; }
 .enroll-card { padding: 24px; }
-.steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 20px; }
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 20px; }
 .step {
   font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px;
   padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
@@ -295,8 +295,8 @@ td { padding: 12px 16px; font-size: 13.5px; }
 .step.current { border-color: var(--accent); color: var(--text); }
 .step.current span, .step.done span { background: var(--accent); color: #fff; }
 .step.done { color: var(--granted); }
-.scan-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0; }
-.scan-pane { border: 1px solid var(--border); border-radius: 10px; padding: 12px; background: var(--bg); }
+
+
 .scan-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .4px; }
 .scan-preview {
   min-height: 140px; border-radius: 8px; background: #111827; color: #9ca3af;
@@ -319,7 +319,7 @@ td { padding: 12px 16px; font-size: 13.5px; }
 @media (max-width: 720px) {
   nav { padding: 8px 12px; height: auto; flex-wrap: wrap; }
   .nav-links { width: 100%; overflow-x: auto; }
-  .form-row, .scan-grid, .steps { grid-template-columns: 1fr; }
+  .form-row, .steps { grid-template-columns: 1fr; }
   .nav-logo img { width: 90px; height: 56px; }
 }
 

@@ -63,7 +63,6 @@
 
     <div class="card user-card" id="user-card">
       <div class="user-card-header">
-        <div class="user-avatar" id="user-avatar"></div>
         <div>
           <div class="user-name" id="user-name">—</div>
           <span class="user-role" id="user-role">—</span>
@@ -114,10 +113,13 @@ function fmtDate(iso) {
   return new Date(iso).toLocaleDateString("ru-RU");
 }
 
+const userCache = new Map();
+let logsAbort = null;
+
 async function loadStats() {
   try {
-    const r = await fetch(API + "/stats");
-    const d = await r.json();
+    const { ok, data: d } = await api("/stats");
+    if (!ok) return;
     document.getElementById("stat-total").textContent = d.total_users ?? "—";
     document.getElementById("stat-granted").textContent = d.granted ?? "—";
     document.getElementById("stat-denied").textContent = d.denied ?? "—";
@@ -135,11 +137,17 @@ async function loadLogs() {
   if (search) params.append("search", search);
   if (from) params.append("from", from);
   if (to) params.append("to", to);
+  if (logsAbort) logsAbort.abort();
+  logsAbort = new AbortController();
   const tbody = document.getElementById("log-tbody");
   tbody.innerHTML = `<tr><td colspan="6" class="loading">Загрузка...</td></tr>`;
   try {
-    const r = await fetch(API + "/logs?" + params);
-    const rows = await r.json();
+    const { ok, status, data: rows } = await api("/logs?" + params, { signal: logsAbort.signal });
+    if (!ok) {
+      if (status === 401) { location.href = "login.html"; return; }
+      tbody.innerHTML = `<tr><td colspan="6" class="td-empty">${esc(rows.error || "Ошибка загрузки журнала")}</td></tr>`;
+      return;
+    }
     document.getElementById("log-count").textContent = `Записей: ${rows.length}`;
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Записи не найдены</td></tr>`;
@@ -159,7 +167,8 @@ async function loadLogs() {
         <td>${esc(row.details || "—")}</td>
       </tr>`;
     }).join("");
-  } catch {
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
     tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Ошибка подключения к серверу</td></tr>`;
   }
 }
@@ -167,11 +176,20 @@ async function loadLogs() {
 async function selectRow(tr, userId) {
   document.querySelectorAll("tbody tr").forEach(r => r.classList.remove("selected"));
   tr.classList.add("selected");
-  if (!userId) return;
+  const card = document.getElementById("user-card");
+  if (!userId) {
+    card.classList.remove("visible");
+    return;
+  }
   try {
-    const r = await fetch(API + "/users/" + userId);
-    const u = await r.json();
-    document.getElementById("user-card").classList.add("visible");
+    let u = userCache.get(userId);
+    if (!u) {
+      const res = await api("/users/" + userId + "?brief=1");
+      if (!res.ok) return;
+      u = res.data;
+      userCache.set(userId, u);
+    }
+    card.classList.add("visible");
     document.getElementById("user-name").textContent = u.name || "—";
     document.getElementById("user-role").textContent = ROLE_LABEL[u.role] || u.role || "—";
     document.getElementById("user-dept").textContent = u.department || "—";

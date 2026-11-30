@@ -13,6 +13,13 @@ function esc(s) {
   }[c]));
 }
 
+function showResult(id, type, text) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.className = "result " + type;
+  el.textContent = text;
+}
+
 async function api(path, opts = {}) {
   const r = await fetch(API + path, { credentials: "include", ...opts });
   let data = {};

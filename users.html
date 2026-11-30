@@ -98,15 +98,17 @@
 <script src="js/app.js"></script>
 <script>
 const roleClass = { student: "role-student", teacher: "role-teacher", staff: "role-staff", operator: "role-staff", admin: "role-admin" };
-let fpSession = null, fpCap1 = null;
+let fpSession = null, fpCap1 = null, usersMap = new Map(), rolesCache = null;
 
 async function loadUsers() {
   const tbody = document.getElementById("users-tbody");
   const { ok, data } = await api("/users");
   if (!ok) {
+    usersMap.clear();
     tbody.innerHTML = `<tr><td colspan="8" class="td-empty">${esc(data.error || "Нет доступа")}</td></tr>`;
     return;
   }
+  usersMap = new Map(data.map(u => [u.id, u]));
   if (!data.length) {
     tbody.innerHTML = `<tr><td colspan="8" class="td-empty">Пользователи не найдены</td></tr>`;
     return;
@@ -183,6 +185,7 @@ document.getElementById("btn-newdb").onclick = async () => {
   });
   btn.disabled = false;
   dbResult(ok ? "success" : "error", ok ? data.message : (data.error || "Ошибка"));
+  rolesCache = null;
   loadUsers();
   loadBackups();
 };
@@ -195,9 +198,12 @@ async function resetLearned(id, name) {
 }
 
 async function fillRoles(selected) {
-  const { data } = await api("/roles");
+  if (!rolesCache) {
+    const { data } = await api("/roles");
+    rolesCache = Array.isArray(data) ? data : [];
+  }
   const sel = document.getElementById("edit-role");
-  const list = Array.isArray(data) ? data : [];
+  const list = [...rolesCache];
   if (selected && !list.some(r => r.value === selected)) {
     list.push({ value: selected, label: ROLE_LABEL[selected] || selected });
   }
@@ -206,7 +212,8 @@ async function fillRoles(selected) {
 }
 
 async function openEdit(id) {
-  const { data: u } = await api("/users/" + id);
+  const u = usersMap.get(id);
+  if (!u) return;
   document.getElementById("edit-id").value = u.id;
   document.getElementById("edit-name").value = u.name || "";
   document.getElementById("edit-dept").value = u.department || "";
@@ -233,6 +240,7 @@ async function saveUser() {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   });
   if (!ok) { alert(data.error || "Ошибка"); return; }
+  rolesCache = null;
   closeModal();
   loadUsers();
 }
@@ -271,16 +279,23 @@ async function fpScan() {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
     });
     if (!cap.ok) { status.textContent = cap.data.error || "Сканер недоступен"; return; }
-    fpCap1 = cap.data.capture_id;
-    document.getElementById("fp-prev").innerHTML = `<img src="${cap.data.preview}" alt="">`;
     const fd = new FormData();
     fd.append("capture_id", cap.data.capture_id);
     if (fpSession) fd.append("session_id", fpSession);
     const r = await api(`/users/${uid}/fingerprint`, { method: "POST", body: fd });
     if (!r.ok) {
       status.textContent = r.data.error || "Ошибка";
-      if (r.status === 404) { fpSession = null; btn.textContent = "Скан 1 / 3"; }
+      if (r.status === 404) { fpSession = fpCap1 = null; btn.textContent = "Скан 1 / 3"; }
       return;
+    }
+    fpCap1 = cap.data.capture_id;
+    const prev = document.getElementById("fp-prev");
+    prev.textContent = "";
+    if (cap.data.preview) {
+      const img = document.createElement("img");
+      img.src = cap.data.preview;
+      img.alt = "";
+      prev.appendChild(img);
     }
     if (r.data.status === "awaiting_samples") {
       fpSession = r.data.session_id;

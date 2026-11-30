@@ -59,12 +59,6 @@
 
 <script src="js/app.js"></script>
 <script>
-function show(id, type, text) {
-  const el = document.getElementById(id);
-  el.className = "result " + type;
-  el.textContent = text;
-}
-
 async function boot() {
   await setupNav("");
   const params = new URLSearchParams(location.search);
@@ -79,7 +73,7 @@ async function boot() {
 
 document.getElementById("login-form").addEventListener("submit", async e => {
   e.preventDefault();
-  show("login-res", "loading", "Проверка…");
+  showResult("login-res", "loading", "Проверка…");
   const { ok, data } = await api("/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -89,7 +83,7 @@ document.getElementById("login-form").addEventListener("submit", async e => {
     })
   });
   if (!ok) {
-    show("login-res", "error", data.error || "Ошибка входа");
+    showResult("login-res", "error", data.error || "Ошибка входа");
     return;
   }
   if (data.user.must_change_password) {
@@ -97,7 +91,7 @@ document.getElementById("login-form").addEventListener("submit", async e => {
     document.getElementById("change-form").hidden = false;
     document.getElementById("old-pass").value = document.getElementById("password").value;
     document.getElementById("auth-title").textContent = "Смена пароля";
-    show("change-res", "info", "Задайте свой пароль.");
+    showResult("change-res", "info", "Задайте свой пароль.");
     return;
   }
   location.href = safeNext(new URLSearchParams(location.search).get("next"));
@@ -107,7 +101,7 @@ document.getElementById("change-form").addEventListener("submit", async e => {
   e.preventDefault();
   const a = document.getElementById("new-pass").value;
   const b = document.getElementById("new-pass2").value;
-  if (a !== b) { show("change-res", "error", "Пароли не совпадают"); return; }
+  if (a !== b) { showResult("change-res", "error", "Пароли не совпадают"); return; }
   const { ok, data } = await api("/auth/change-password", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -116,7 +110,7 @@ document.getElementById("change-form").addEventListener("submit", async e => {
       new_password: a
     })
   });
-  if (!ok) { show("change-res", "error", data.error || "Не удалось сменить пароль"); return; }
+  if (!ok) { showResult("change-res", "error", data.error || "Не удалось сменить пароль"); return; }
   location.href = safeNext(new URLSearchParams(location.search).get("next"));
 });
 
