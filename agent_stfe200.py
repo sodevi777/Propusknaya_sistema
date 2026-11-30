@@ -2,10 +2,16 @@
 """Локальный Windows-агент сканера → Flask API."""
 from __future__ import annotations
 import argparse
+import base64
+from contextlib import nullcontext
 import os
+import random
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+import cv2
 
 try:
     import requests
@@ -16,25 +22,49 @@ except ImportError:
 API_BASE = os.environ.get("FP_API", "http://localhost:8080/api")
 CAPTURE_TIMEOUT = float(os.environ.get("FP_TIMEOUT", "15"))
 SENSOR_INDEX = int(os.environ.get("FP_SENSOR_INDEX", "0"))
+_API_KEY_CACHE: str | None = None
 
 
-def capture_fingerprint(out_path: str | None = None) -> str:
-    path = out_path or str(Path(tempfile.gettempdir()) / "stfe200_scan.bmp")
-    mode = os.environ.get("FP_MODE", "libzkfp").lower()
+def _headers() -> dict:
+    global _API_KEY_CACHE
+    if _API_KEY_CACHE is None:
+        key = os.environ.get("FP_API_KEY", "")
+        if not key:
+            key_file = Path(__file__).parent / ".fp_api_key"
+            if key_file.is_file():
+                key = key_file.read_text(encoding="utf-8").strip()
+        _API_KEY_CACHE = key
+    return {"X-Api-Key": _API_KEY_CACHE} if _API_KEY_CACHE else {}
+
+
+def _open_scanner(mode: str):
     if mode == "mock":
-        import random
-        from scanner import MockCapture
-        MockCapture(seed=random.randint(1, 10_000_000)).capture_to_file(path)
-        print(f"[MOCK] Демо-отпечаток (не настоящий палец): {path}")
-        return path
+        return nullcontext(None)
+    from scanner import get_capture
+    print(f"[agent] mode={mode}, python={64 if sys.maxsize > 2**32 else 32}-bit")
     try:
-        from scanner import get_capture
-        print(f"[agent] mode={mode}, python={64 if sys.maxsize > 2**32 else 32}-bit")
-        cap = get_capture(mode, timeout_sec=CAPTURE_TIMEOUT, sensor_index=SENSOR_INDEX)
-        with cap:
-            cap.capture_to_file(path)
+        return get_capture(mode, timeout_sec=CAPTURE_TIMEOUT, sensor_index=SENSOR_INDEX)
+    except Exception as e:
+        print(f"[!] Не удалось открыть сканер: {e}")
+        sys.exit(1)
+
+
+def _grab_scan(cap, mode: str, mock_seed: int | None = None, out_path: str | None = None) -> tuple[str | None, bytes | None]:
+    """Снять отпечаток: вернуть (путь_к_файлу, шаблон_ZK_или_None)."""
+    path = out_path or str(Path(tempfile.gettempdir()) / "stfe200_scan.bmp")
+    if mode == "mock":
+        from scanner import MockCapture
+        seed = mock_seed if mock_seed is not None else random.randint(1, 10_000_000)
+        MockCapture(seed=seed).capture_to_file(path)
+        print(f"[MOCK] Демо-отпечаток (seed={seed}, не настоящий палец): {path}")
+        return path, None
+    try:
+        img, tpl = cap.capture_with_template()
+        if tpl:
+            return None, tpl
+        cv2.imwrite(path, img)
         print(f"[ST-FE200] Захват сохранён: {path}")
-        return path
+        return path, None
     except RuntimeError as e:
         print(f"[!] Реальный сканер недоступен: {e}")
     except Exception as e:
@@ -43,47 +73,34 @@ def capture_fingerprint(out_path: str | None = None) -> str:
     env_img = os.environ.get("FP_IMAGE")
     if env_img and os.path.isfile(env_img):
         print(f"[FILE] Используется изображение: {env_img}")
-        return env_img
+        return env_img, None
 
-    # Демо-скан — только по явной просьбе (FP_MODE=mock). Раньше агент молча подставлял
-    # один и тот же демо-отпечаток, и регистрация без сканера записывала фальшивый палец.
     print("[!] Скан не получен: сканер недоступен. Для демо без сканера: set FP_MODE=mock")
     sys.exit(1)
 
 
-def _headers() -> dict:
-    api_key = os.environ.get("FP_API_KEY", "")
-    if not api_key:
-        key_file = Path(__file__).parent / ".fp_api_key"
-        if key_file.is_file():
-            api_key = key_file.read_text(encoding="utf-8").strip()
-    return {"X-Api-Key": api_key} if api_key else {}
-
-
-def _post(endpoint: str, data: dict, image_path: str | None = None):
+def _post(endpoint: str, data: dict | None = None, image_path: str | None = None, template: bytes | None = None):
     url = f"{API_BASE.rstrip('/')}/{endpoint.lstrip('/')}"
-    if image_path:
+    payload = dict(data or {})
+    if template is not None:
+        payload["template_b64"] = base64.b64encode(template).decode("ascii")
+        r = requests.post(url, data=payload, headers=_headers(), timeout=30)
+    elif image_path:
         with open(image_path, "rb") as f:
-            r = requests.post(url, files={"image": f}, data=data, headers=_headers(), timeout=30)
+            r = requests.post(url, files={"image": f}, data=payload, headers=_headers(), timeout=30)
     else:
-        r = requests.post(url, data=data, headers=_headers(), timeout=30)
+        r = requests.post(url, data=payload, headers=_headers(), timeout=30)
     try:
         return r.status_code, r.json()
     except Exception:
         return r.status_code, {"error": r.text}
 
 
-def post_image(endpoint: str, image_path: str, extra: dict | None = None):
-    return _post(endpoint, extra or {}, image_path)
-
-
-def post_form(endpoint: str, data: dict):
-    return _post(endpoint, data)
-
-
 def cmd_auth(args):
-    path = capture_fingerprint()
-    code, data = post_image("fingerprint/authenticate", path)
+    mode = os.environ.get("FP_MODE", "libzkfp").lower()
+    with _open_scanner(mode) as cap:
+        path, tpl = _grab_scan(cap, mode)
+    code, data = _post("fingerprint/authenticate", image_path=path, template=tpl)
     if code == 200 and data.get("access"):
         print(f"ДОСТУП РАЗРЕШЁН: {data.get('name')} ({data.get('role')})  сходство={data.get('similarity')}")
     else:
@@ -95,7 +112,6 @@ def cmd_auth(args):
 
 def cmd_watch(args):
     """Постоянный режим: сканер ждёт палец → проверка → снова ждёт."""
-    import time
     from scanner import get_capture
 
     mode = os.environ.get("FP_MODE", "libzkfp")
@@ -113,15 +129,22 @@ def cmd_watch(args):
         with cap:
             while True:
                 try:
-                    cap.capture_to_file(path)
+                    img, tpl = cap.capture_with_template()
                 except RuntimeError as e:
                     # таймаут ожидания пальца — просто ждём снова
                     print(f"[watch] {e} — жду снова…")
                     continue
-                except KeyboardInterrupt:
-                    raise
-                code, data = post_image("fingerprint/authenticate", path)
                 ts = time.strftime("%H:%M:%S")
+                try:
+                    if tpl:
+                        code, data = _post("fingerprint/authenticate", template=tpl)
+                    else:
+                        cv2.imwrite(path, img)
+                        code, data = _post("fingerprint/authenticate", image_path=path)
+                except requests.RequestException as e:
+                    print(f"[{ts}] ОШИБКА СЕТИ: {e}")
+                    time.sleep(delay)
+                    continue
                 if code == 200 and data.get("access"):
                     print(f"[{ts}] ДОСТУП: {data.get('name')} ({data.get('role')}) sim={data.get('similarity')}")
                 else:
@@ -129,42 +152,48 @@ def cmd_watch(args):
                 time.sleep(delay)
     except KeyboardInterrupt:
         print("\n[watch] Остановлено.")
-    finally:
-        try:
-            cap.close()
-        except Exception:
-            pass
 
 
-def collect_enroll_scans(session_id: str, done: int, need: int) -> bool:
+def collect_enroll_scans(session_id: str, done: int, need: int, cap=None, mode: str | None = None,
+                         mock_seed: int | None = None) -> bool:
     """Досканировать палец до need согласованных сканов (как на сайте)."""
-    while done < need:
-        print(f"Скан {done + 1}/{need}: снимите палец и приложите снова...")
-        path = capture_fingerprint()
-        code, data = post_image("fingerprint/enroll/verify", path, extra={"session_id": session_id})
-        if code == 200:
-            done = data.get("samples_done", done + 1)
-            print(f"   принят (сходство {data.get('similarity')})")
-            continue
-        print("  ", data.get("error", data))
-        if code == 400:          # не совпал с предыдущими — пробуем ещё раз
-            continue
-        return False             # дубль (409) или сессия истекла (404)
+    mode = (mode or os.environ.get("FP_MODE", "libzkfp")).lower()
+    if mock_seed is None and mode == "mock":
+        mock_seed = random.randint(1, 10_000_000)
+    ctx = nullcontext(cap) if cap is not None else _open_scanner(mode)
+    with ctx as active_cap:
+        while done < need:
+            print(f"Скан {done + 1}/{need}: снимите палец и приложите снова...")
+            path, tpl = _grab_scan(active_cap, mode, mock_seed=mock_seed)
+            code, data = _post("fingerprint/enroll/verify", {"session_id": session_id},
+                               image_path=path, template=tpl)
+            if code == 200:
+                done = data.get("samples_done", done + 1)
+                print(f"   принят (сходство {data.get('similarity')})")
+                continue
+            print("  ", data.get("error", data))
+            if code == 400:          # не совпал с предыдущими — пробуем ещё раз
+                continue
+            return False             # дубль (409) или сессия истекла (404)
     return True
 
 
 def cmd_enroll_start(args):
     """Регистрация из консоли, шаг 1: снять все 3 скана одного пальца."""
-    path = capture_fingerprint()
-    code, data = post_image("fingerprint/enroll/start", path)
-    if code != 200:
-        print(data.get("error", data))
-        return None
-    sid = data["session_id"]
-    need = data.get("samples_needed", 3)
-    print(f"Скан 1/{need} принят")
-    if not collect_enroll_scans(sid, data.get("samples_done", 1), need):
-        return None
+    mode = os.environ.get("FP_MODE", "libzkfp").lower()
+    mock_seed = random.randint(1, 10_000_000) if mode == "mock" else None
+    with _open_scanner(mode) as cap:
+        path, tpl = _grab_scan(cap, mode, mock_seed=mock_seed)
+        code, data = _post("fingerprint/enroll/start", image_path=path, template=tpl)
+        if code != 200:
+            print(data.get("error", data))
+            return None
+        sid = data["session_id"]
+        need = data.get("samples_needed", 3)
+        print(f"Скан 1/{need} принят")
+        if not collect_enroll_scans(sid, data.get("samples_done", 1), need,
+                                    cap=cap, mode=mode, mock_seed=mock_seed):
+            return None
     print("Все сканы согласованы. Подтвердите регистрацию:")
     print(f'   python agent_stfe200.py enroll-confirm --session {sid} --name "ФИО" --role student')
     return sid
@@ -183,12 +212,12 @@ def cmd_enroll_confirm(args):
         "email": args.email or "",
         "phone": args.phone or "",
     }
-    code, data = post_form("fingerprint/enroll/confirm", form)
+    code, data = _post("fingerprint/enroll/confirm", form)
     if code == 400 and "samples_needed" in data:
         print(data.get("error"))
         if not collect_enroll_scans(args.session, data["samples_done"], data["samples_needed"]):
             return False
-        code, data = post_form("fingerprint/enroll/confirm", form)
+        code, data = _post("fingerprint/enroll/confirm", form)
     if code == 200:
         print(f"Зарегистрирован: {data.get('name')} (id={data.get('user_id')}), "
               f"шаблонов {data.get('templates')}")
@@ -204,22 +233,25 @@ def cmd_add_fp(args):
         print("--uid обязателен")
         sys.exit(1)
     # Замена отпечатка: 3 согласованных скана, как при регистрации
+    mode = os.environ.get("FP_MODE", "libzkfp").lower()
+    mock_seed = random.randint(1, 10_000_000) if mode == "mock" else None
     extra = {}
-    while True:
-        path = capture_fingerprint()
-        code, data = post_image(f"users/{args.uid}/fingerprint", path, extra=extra)
-        if code != 200:
-            print(data.get("error", data))
-            if code == 400 and extra:
-                print("Повторите скан того же пальца.")
+    with _open_scanner(mode) as cap:
+        while True:
+            path, tpl = _grab_scan(cap, mode, mock_seed=mock_seed)
+            code, data = _post(f"users/{args.uid}/fingerprint", extra, image_path=path, template=tpl)
+            if code != 200:
+                print(data.get("error", data))
+                if code == 400 and extra:
+                    print("Повторите скан того же пальца.")
+                    continue
+                return False
+            if data.get("status") == "awaiting_samples":
+                extra = {"session_id": data["session_id"]}
+                print(data.get("message", "Скан принят. Приложите палец снова..."))
                 continue
-            return False
-        if data.get("status") == "awaiting_samples":
-            extra = {"session_id": data["session_id"]}
-            print(data.get("message", "Скан принят. Приложите палец снова..."))
-            continue
-        print(f"{data.get('message', 'Отпечаток заменён')} (id={args.uid})")
-        return True
+            print(f"{data.get('message', 'Отпечаток заменён')} (id={args.uid})")
+            return True
 
 
 def main():

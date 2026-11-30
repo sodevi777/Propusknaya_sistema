@@ -25,7 +25,7 @@
 - Frontend: HTML/CSS/JS (`index`, `login`, `register`, `users`)
 - Агент: `agent_stfe200.py` (`auth`, `watch`)
 - Сканер: `scanner.py` (mock / file / libzkfp / biokey)
-- Матчинг: `fp_match.py` (v4, HOG-ориентации + точки)
+- Матчинг: `fp_match.py` (v5, ZKTeco `libzkfp.dll`)
 
 ## Роли и доступ
 

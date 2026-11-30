@@ -66,6 +66,8 @@ class Gallery:
         self.next_id += 1
         self.tpl[tid] = {"uid": uid, "t": t, "source": source, "hits": 0, "clock": self.clock}
         self.m.add(tid, t)
+        if source != "learned":
+            return
         learned = [i for i, v in self.tpl.items() if v["uid"] == uid and v["source"] == "learned" and i != tid]
         while len(learned) + 1 > fm.MAX_LEARNED_TEMPLATES:
             victim = fm.pick_template_to_evict(
@@ -87,6 +89,7 @@ class Gallery:
             plan = []
             if fm.learning_decision(t, known, d)["learn"]:
                 plan.append(t)
+                known.append(t)
             retried = 0
             for x in reversed(self.denies):
                 if retried >= fm.RETRY_MAX_PER_PASS:
@@ -94,6 +97,7 @@ class Gallery:
                 if fm.retry_learnable(x, t) and fm.closest_score(x, known) < fm.LEARN_DUP_SCORE \
                         and not fm.find_duplicate_owner(x, self.m, self.owner, exclude_user=uid):
                     plan.append(x)
+                    known.append(x)
                     retried += 1
             self.denies = [x for x in self.denies if not fm.retry_learnable(x, t)]
             for x in plan:
@@ -109,12 +113,17 @@ def run(learn: bool, n_users: int, n_passes: int, seed: int):
     habits = [(rng.normal(0, 25), rng.normal(0, 25), rng.normal(0, 0.25)) for _ in range(n_users)]
     g = Gallery(learn)
     for uid, s in enumerate(seeds, start=1):
-        n = 0
-        while n < fm.ENROLL_SAMPLES:
+        enroll_tpls = []
+        while len(enroll_tpls) < fm.ENROLL_SAMPLES:
             t = template(enroll_scan(s, rng))
             if t is not None:
-                g.add(uid, t, "enroll")
-                n += 1
+                enroll_tpls.append(t)
+        if len(enroll_tpls) >= 3:
+            merged = g.m.merge(*enroll_tpls[:3])
+            if merged:
+                g.add(uid, merged, "enroll")
+        for t in enroll_tpls:
+            g.add(uid, t, "enroll")
 
     first_try = {"early": [0, 0], "late": [0, 0]}
     wrong = 0
