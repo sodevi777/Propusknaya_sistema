@@ -1,10 +1,11 @@
 """
-Абстракция захвата отпечатка: Mock / File / libzkfp / Biokey (ST-FE200 / ZK9500).
+Абстракция захвата отпечатка: Mock / File / libzkfp (ST-FE200 / ZK9500).
 """
 from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -17,7 +18,7 @@ class FingerprintCapture(ABC):
     def capture(self) -> np.ndarray:
         ...
 
-    def capture_with_template(self) -> tuple[np.ndarray, bytes | None]:
+    def capture_with_template(self, stop_event: threading.Event | None = None) -> tuple[np.ndarray, bytes | None]:
         """Снимок и шаблон ZK, если сканер его отдаёт (иначе шаблон извлечёт сервер)."""
         return self.capture(), None
 
@@ -59,6 +60,7 @@ class FileCapture(FingerprintCapture):
 SYN_H, SYN_W = 375, 300
 _GABOR = None
 _MASTERS: dict[int, np.ndarray] = {}
+_SYN_LOCK = threading.Lock()
 
 
 def _gabor_kernels(n: int = 16, period: float = 8.5) -> list:
@@ -72,9 +74,13 @@ def _gabor_kernels(n: int = 16, period: float = 8.5) -> list:
 def synthetic_master(seed: int) -> np.ndarray:
     """Узор пальца для seed (кэшируется): значения −1…1."""
     global _GABOR
-    if seed in _MASTERS:
-        return _MASTERS[seed]
-    _GABOR = _GABOR or _gabor_kernels()
+    with _SYN_LOCK:
+        cached = _MASTERS.get(seed)
+        if cached is not None:
+            return cached
+        if _GABOR is None:
+            _GABOR = _gabor_kernels()
+        gabor = _GABOR
     r = np.random.RandomState(seed)
     ys, xs = np.mgrid[0:SYN_H, 0:SYN_W].astype(np.float32)
     cx, cy = r.uniform(0.35, 0.65) * SYN_W, r.uniform(0.3, 0.55) * SYN_H
@@ -83,18 +89,19 @@ def synthetic_master(seed: int) -> np.ndarray:
     for _ in range(3):
         k = r.uniform(-1, 1, 2) * 0.02
         th += r.uniform(0.1, 0.35) * np.sin(k[0] * xs + k[1] * ys + r.uniform(0, 6.3))
-    bins = (np.mod(th, np.pi) / np.pi * len(_GABOR)).astype(int) % len(_GABOR)
+    bins = (np.mod(th, np.pi) / np.pi * len(gabor)).astype(int) % len(gabor)
     img = r.normal(0, 1, (SYN_H, SYN_W)).astype(np.float32)
     for _ in range(12):
         out = np.zeros_like(img)
-        for i, k in enumerate(_GABOR):
+        for i, k in enumerate(gabor):
             m = bins == i
             if m.any():
                 out[m] = cv2.filter2D(img, -1, k)[m]
         img = np.tanh(out / (out.std() + 1e-6) * 1.5)
-    if len(_MASTERS) > 64:
-        _MASTERS.clear()
-    _MASTERS[seed] = img
+    with _SYN_LOCK:
+        if len(_MASTERS) > 64:
+            _MASTERS.clear()
+        _MASTERS[seed] = img
     return img
 
 
@@ -118,7 +125,7 @@ class MockCapture(FingerprintCapture):
     """Демо-сканер: каждый снимок — тот же синтетический палец (seed), но приложенный
     немного по-другому, как живой палец."""
 
-    def __init__(self, seed: int = 42, size: tuple = (SYN_H, SYN_W)):
+    def __init__(self, seed: int = 42):
         self.seed = seed
 
     def capture(self) -> np.ndarray:
@@ -128,8 +135,8 @@ class MockCapture(FingerprintCapture):
                                  noise=rng.uniform(8, 14))
 
 
-# Поиск DLL и PATH — общие с матчером (zk_sdk); старые имена оставлены для диагностики
-from zk_sdk import add_dll_dir as _add_dll_dir, candidate_paths as _libzkfp_candidate_paths  # noqa: E402,F401
+# Поиск DLL — общий с матчером (zk_sdk); _libzkfp_candidate_paths оставлен для диагностики
+from zk_sdk import candidate_paths as _libzkfp_candidate_paths  # noqa: E402,F401
 import zk_sdk  # noqa: E402
 
 
@@ -164,12 +171,13 @@ class LibZKFPCapture(FingerprintCapture):
         self._handle = h
         try:
             buf = (ctypes.c_ubyte * 4)()
-            size = ctypes.c_uint(4)
-            if self._dll.ZKFPM_GetParameters(h, 1, buf, ctypes.byref(size)) == 0:
-                self._w = int.from_bytes(bytes(buf[:4]), "little")
-            size = ctypes.c_uint(4)
-            if self._dll.ZKFPM_GetParameters(h, 2, buf, ctypes.byref(size)) == 0:
-                self._h = int.from_bytes(bytes(buf[:4]), "little")
+            with zk_sdk._LOCK:
+                size = ctypes.c_uint(4)
+                if self._dll.ZKFPM_GetParameters(h, 1, buf, ctypes.byref(size)) == 0:
+                    self._w = int.from_bytes(bytes(buf[:4]), "little")
+                size = ctypes.c_uint(4)
+                if self._dll.ZKFPM_GetParameters(h, 2, buf, ctypes.byref(size)) == 0:
+                    self._h = int.from_bytes(bytes(buf[:4]), "little")
         except Exception:
             pass
         print(f"[libzkfp] Сканер открыт: {self._dll_path}, кадр {self._w}×{self._h}")
@@ -186,7 +194,7 @@ class LibZKFPCapture(FingerprintCapture):
     def capture(self) -> np.ndarray:
         return self.capture_with_template()[0]
 
-    def capture_with_template(self) -> tuple[np.ndarray, bytes | None]:
+    def capture_with_template(self, stop_event: threading.Event | None = None) -> tuple[np.ndarray, bytes | None]:
         """Снимок и шаблон ZK, который сканер считает сам (раньше выбрасывался)."""
         import ctypes
         import time
@@ -199,6 +207,8 @@ class LibZKFPCapture(FingerprintCapture):
         deadline = time.time() + self.timeout_sec
         last = -1
         while time.time() < deadline:
+            if stop_event and stop_event.is_set():
+                raise RuntimeError("Остановлено")
             tpl_size.value = zk_sdk.TEMPLATE_MAX
             with zk_sdk._LOCK:
                 rc = self._dll.ZKFPM_AcquireFingerprint(
@@ -209,81 +219,12 @@ class LibZKFPCapture(FingerprintCapture):
                 arr = np.frombuffer(img_buf, dtype=np.uint8).copy().reshape((self._h, self._w))
                 tpl = bytes(tpl_buf[: tpl_size.value]) if tpl_size.value else None
                 return arr, tpl
-            time.sleep(0.15)
+            if stop_event:
+                if stop_event.wait(0.15):
+                    raise RuntimeError("Остановлено")
+            else:
+                time.sleep(0.15)
         raise RuntimeError(f"Таймаут ожидания пальца (последний код {last})")
-
-
-class STFE200Capture(FingerprintCapture):
-    """Захват через ActiveX Biokey.ocx / ZKFPEngX (обычно 32-bit Python + pywin32).
-
-    Основной рабочий путь для ZK9500 — LibZKFPCapture (libzkfp.dll), не ActiveX.
-    """
-
-    PROG_IDS = (
-        "ZKFPEngXControl.ZKFPEngX",
-        "ZKFPEngX.ZKFPEngX",
-        "ZKFinger.ZKFPEngX",
-    )
-    CLSID = "{CA69969C-2F27-41D3-954D-A48B941C3BA7}"
-    TYPELIB_GUID = "{00000000-0000-0000-0000-000000000000}"  # заглушка; реальный GUID у OCX свой
-
-    def __init__(self, timeout_sec: float = 15.0, sensor_index: int = 0):
-        if sys.platform != "win32":
-            raise RuntimeError("Biokey.ocx только на Windows")
-        self.timeout_sec = timeout_sec
-        self.sensor_index = sensor_index
-        self._eng = None
-
-    def open(self) -> None:
-        try:
-            import win32com.client
-        except ImportError:
-            raise RuntimeError("Нужен pywin32: pip install pywin32")
-        last_err = None
-        for name in list(self.PROG_IDS) + [self.CLSID]:
-            try:
-                self._eng = win32com.client.Dispatch(name)
-                print(f"[Biokey] ActiveX: {name}")
-                last_err = None
-                break
-            except Exception as e:
-                last_err = e
-        if self._eng is None:
-            raise RuntimeError(
-                f"Не удалось создать ActiveX ZKFPEngX: {last_err}. "
-                "Для ZK9500 используйте --mode libzkfp (рекомендуется). "
-                "Biokey.ocx обычно требует 32-bit Python + regsvr32."
-            )
-        for idx in (self.sensor_index, 0, 1):
-            try:
-                code = self._eng.InitEngine()
-            except Exception:
-                try:
-                    code = self._eng.InitEngine(idx)
-                except Exception as e:
-                    print(f"[Biokey] InitEngine(SensorIndex={idx}) ошибка: {e}")
-                    continue
-            print(f"[Biokey] InitEngine(SensorIndex={idx}) = {code}")
-            if code == 0:
-                return
-        raise RuntimeError(
-            "InitEngine не открыл сканер. "
-            "ZkFingerDemo работает → используйте --mode libzkfp с libzkfp.dll."
-        )
-
-    def close(self) -> None:
-        if self._eng:
-            try:
-                self._eng.EndEngine()
-            except Exception:
-                pass
-            self._eng = None
-
-    def capture(self) -> np.ndarray:
-        raise RuntimeError(
-            "Biokey.ocx требует оконный контекст ActiveX. "
-            "Используйте --mode libzkfp (рекомендуется) или демо-ПО."
-        )
 
 
 def get_capture(
@@ -300,28 +241,17 @@ def get_capture(
         if not path:
             raise ValueError("--path обязателен для mode=file")
         return FileCapture(path)
-    if mode in ("libzkfp", "zk9500"):
+    if mode in ("libzkfp", "zk9500", "auto"):
         return LibZKFPCapture(dll_path=dll_path, timeout_sec=timeout_sec, sensor_index=sensor_index)
     if mode in ("st-fe200", "biokey"):
-        return STFE200Capture(timeout_sec=timeout_sec, sensor_index=sensor_index)
-    if mode == "auto":
-        errors = []
-        for m in ("libzkfp", "st-fe200"):
-            try:
-                return get_capture(
-                    m, timeout_sec=timeout_sec, sensor_index=sensor_index,
-                    path=path, dll_path=dll_path,
-                )
-            except Exception as e:
-                errors.append(f"{m}: {e}")
-        raise RuntimeError("auto: не удалось открыть сканер:\n" + "\n".join(errors))
+        raise RuntimeError("Режим Biokey.ocx не поддерживается; используйте mode=libzkfp")
     raise ValueError(f"Неизвестный mode: {mode}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Тест захвата отпечатка")
     parser.add_argument("--mode", default="libzkfp",
-                        choices=["mock", "file", "st-fe200", "biokey", "libzkfp", "zk9500", "auto"])
+                        choices=["mock", "file", "libzkfp", "zk9500", "auto"])
     parser.add_argument("--path", default=None, help="Путь к BMP/JPG для mode=file")
     parser.add_argument("--dll", default=None, help="Полный путь к libzkfp.dll")
     parser.add_argument("--out", default="scan.bmp")
@@ -347,30 +277,6 @@ def main():
         print(f"LIBZKFP_DLL / FP_DLL = {env or '(не задано)'}")
         if not found_any:
             print("→ DLL не видна. Скопируйте libzkfp.dll в sdk\\ или укажите --dll / LIBZKFP_DLL.")
-
-        print("\n=== Biokey.ocx / COM (дополнительно, часто 32-bit) ===")
-        try:
-            import winreg
-            found_com = False
-            for root_name, root in (("HKCR", winreg.HKEY_CLASSES_ROOT),):
-                for prog in STFE200Capture.PROG_IDS:
-                    try:
-                        winreg.OpenKey(root, prog)
-                        print(f"  [ЕСТЬ] {root_name}\\{prog}")
-                        found_com = True
-                    except OSError:
-                        print(f"  [нет ] {root_name}\\{prog}")
-                try:
-                    winreg.OpenKey(root, f"CLSID\\{STFE200Capture.CLSID}")
-                    print(f"  [ЕСТЬ] CLSID {STFE200Capture.CLSID}")
-                    found_com = True
-                except OSError:
-                    print(f"  [нет ] CLSID {STFE200Capture.CLSID}")
-            if not found_com:
-                print("  COM не зарегистрирован — для ZK9500 это нормально, используйте libzkfp.")
-        except Exception as e:
-            print(f"  Пропуск проверки реестра: {e}")
-
         print("\nРекомендация: python scanner.py --mode libzkfp --out test.bmp")
         return
 
@@ -383,10 +289,10 @@ def main():
             dll_path=args.dll,
         )
         with cap:
-            path = cap.capture_to_file(args.out)
-        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-        h, w = img.shape[:2] if img is not None else (0, 0)
-        print(f"OK: {w}×{h}, сохранено → {path}")
+            img = cap.capture()
+        cv2.imwrite(args.out, img)
+        h, w = img.shape[:2]
+        print(f"OK: {w}×{h}, сохранено → {args.out}")
     except Exception as e:
         print(f"Ошибка: {e}")
         sys.exit(1)

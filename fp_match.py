@@ -66,12 +66,21 @@ def template_from_store(text: str) -> bytes | None:
     return None
 
 
-def encode_fingerprint_image(img: np.ndarray, template: bytes | None = None) -> dict[str, Any]:
-    """Шаблон ZK для скана: от сканера (template) или извлечённый из изображения."""
-    if img is None or getattr(img, "size", 0) == 0:
-        raise ValueError("Пустое изображение")
-    m = zk_sdk.shared_matcher()
-    tpl = template or m.extract(img)
+def encode_fingerprint_image(
+    img: np.ndarray | None = None,
+    template: bytes | None = None,
+    image_path: str | None = None,
+) -> dict[str, Any]:
+    """Шаблон ZK для скана: готовый (template), из файла (image_path) или из массива (img)."""
+    m = zk_sdk.matcher()
+    if template:
+        tpl = template
+    elif image_path:
+        tpl = m.extract_file(image_path)
+    else:
+        if img is None or getattr(img, "size", 0) == 0:
+            raise ValueError("Пустое изображение")
+        tpl = m.extract(img)
     if not tpl:
         raise ValueError("Плохое качество скана: палец не распознан. Приложите палец плотнее.")
     if m.match(tpl, tpl) < MIN_SELF_SCORE:
@@ -86,12 +95,12 @@ def encode_fingerprint_image(img: np.ndarray, template: bytes | None = None) -> 
 
 def match_pair(t1: bytes, t2: bytes) -> int:
     """Сходство двух шаблонов 0–1000."""
-    return zk_sdk.shared_matcher().match(t1, t2)
+    return zk_sdk.matcher().match(t1, t2)
 
 
 def closest_score(probe: bytes, templates: list[bytes]) -> int:
     """Наибольшее сходство пробы с набором шаблонов."""
-    m = zk_sdk.shared_matcher()
+    m = zk_sdk.matcher()
     return max((m.match(probe, t) for t in templates), default=0)
 
 

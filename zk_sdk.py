@@ -199,10 +199,12 @@ class ZKMatcher:
             self._fids.clear()
 
     def fids(self) -> set[int]:
-        return set(self._fids)
+        with _LOCK:
+            return set(self._fids)
 
     def __len__(self) -> int:
-        return len(self._fids)
+        with _LOCK:
+            return len(self._fids)
 
     @contextmanager
     def excluding(self, fids):
@@ -220,10 +222,12 @@ class ZKMatcher:
     # --- сравнение ---
     def identify(self, template: bytes) -> tuple[int | None, int]:
         """Лучший шаблон в кэше: (fid, оценка 0–1000) или (None, 0)."""
-        if not template or not self._fids:
+        if not template:
             return None, 0
         fid, score = c_uint(0), c_uint(0)
         with _LOCK:
+            if not self._fids:
+                return None, 0
             rc = self._dll.ZKFPM_DBIdentify(self._h, _buf(template), len(template), byref(fid), byref(score))
         if rc != 0:
             return None, 0
@@ -244,15 +248,21 @@ class ZKMatcher:
             rc = self._dll.ZKFPM_DBMerge(self._h, _buf(t1), _buf(t2), _buf(t3), out, byref(n))
         return bytes(out[: n.value]) if rc == 0 and n.value else None
 
+    def extract_file(self, path: str) -> bytes | None:
+        """Извлечь шаблон ZK напрямую из файла изображения на диске."""
+        if not path:
+            return None
+        out, n = (c_ubyte * TEMPLATE_MAX)(), c_uint(TEMPLATE_MAX)
+        with _LOCK:
+            rc = self._dll.ZKFPM_ExtractFromImage(self._h, str(path).encode("mbcs"), IMAGE_DPI, out, byref(n))
+        return bytes(out[: n.value]) if rc == 0 and n.value else None
+
     def extract(self, img: np.ndarray) -> bytes | None:
         """Шаблон ZK из изображения (для загруженных файлов и агента)."""
         path = Path(tempfile.gettempdir()) / f"zk_extract_{uuid.uuid4().hex}.bmp"
         cv2.imwrite(str(path), img)
         try:
-            out, n = (c_ubyte * TEMPLATE_MAX)(), c_uint(TEMPLATE_MAX)
-            with _LOCK:
-                rc = self._dll.ZKFPM_ExtractFromImage(self._h, str(path).encode("mbcs"), IMAGE_DPI, out, byref(n))
-            return bytes(out[: n.value]) if rc == 0 and n.value else None
+            return self.extract_file(str(path))
         finally:
             path.unlink(missing_ok=True)
 
@@ -269,6 +279,3 @@ def matcher() -> ZKMatcher:
             _SHARED = ZKMatcher()
             _SHARED.clear()          # на случай, если кто-то уже добавлял шаблоны
         return _SHARED
-
-
-shared_matcher = matcher
