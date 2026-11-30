@@ -79,7 +79,13 @@
 
   <main class="main">
     <div class="table-header">
-      <div class="table-title">Журнал доступа</div>
+      <div class="table-title-wrap">
+        <div class="table-title">Журнал доступа</div>
+        <span class="live-badge" id="live-badge" hidden>
+          <span class="autoscan-dot on" id="live-dot"></span>
+          <span id="live-text">Автономный режим · автообновление</span>
+        </span>
+      </div>
       <div class="table-count" id="log-count">Загрузка...</div>
     </div>
     <div class="table-wrap">
@@ -115,6 +121,8 @@ function fmtDate(iso) {
 
 const userCache = new Map();
 let logsAbort = null;
+let selectedLogId = null, lastTopLogId = null, lastRowsKey = "";
+let asRunning = false, asCount = null, asTimer = null, asPolling = false;
 
 async function loadStats() {
   try {
@@ -129,7 +137,7 @@ async function loadStats() {
   } catch {}
 }
 
-async function loadLogs() {
+async function loadLogs({ silent = false } = {}) {
   const search = document.getElementById("search-input").value.trim();
   const from = document.getElementById("date-from").value;
   const to = document.getElementById("date-to").value;
@@ -140,16 +148,24 @@ async function loadLogs() {
   if (logsAbort) logsAbort.abort();
   logsAbort = new AbortController();
   const tbody = document.getElementById("log-tbody");
-  tbody.innerHTML = `<tr><td colspan="6" class="loading">Загрузка...</td></tr>`;
+  if (!silent) {
+    tbody.innerHTML = `<tr><td colspan="6" class="loading">Загрузка...</td></tr>`;
+  }
   try {
     const { ok, status, data: rows } = await api("/logs?" + params, { signal: logsAbort.signal });
     if (!ok) {
       if (status === 401) { location.href = "login.html"; return; }
-      tbody.innerHTML = `<tr><td colspan="6" class="td-empty">${esc(rows.error || "Ошибка загрузки журнала")}</td></tr>`;
+      if (!silent) {
+        tbody.innerHTML = `<tr><td colspan="6" class="td-empty">${esc(rows.error || "Ошибка загрузки журнала")}</td></tr>`;
+      }
       return;
     }
+    const rowsKey = rows.map(r => r.id).join(",");
+    if (silent && rowsKey === lastRowsKey) return;
     document.getElementById("log-count").textContent = `Записей: ${rows.length}`;
     if (!rows.length) {
+      lastRowsKey = "";
+      lastTopLogId = null;
       tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Записи не найдены</td></tr>`;
       return;
     }
@@ -158,7 +174,10 @@ async function loadLogs() {
       const badge = isGranted
         ? `<span class="badge granted">Пропуск</span>`
         : `<span class="badge denied">Отказ</span>`;
-      return `<tr onclick="selectRow(this, ${row.user_id || "null"})">
+      const isNew = silent && lastTopLogId !== null && row.id > lastTopLogId;
+      const isSel = row.id === selectedLogId;
+      const cls = [isNew ? "row-new" : "", isSel ? "selected" : ""].filter(Boolean).join(" ");
+      return `<tr${cls ? ` class="${cls}"` : ""} onclick="selectRow(this, ${row.user_id || "null"}, ${row.id})">
         <td>${row.fio ? esc(row.fio) : "<em style='color:#aaa'>Неизвестен</em>"}</td>
         <td>${esc(row.department || "—")}</td>
         <td>${badge}</td>
@@ -167,13 +186,18 @@ async function loadLogs() {
         <td>${esc(row.details || "—")}</td>
       </tr>`;
     }).join("");
+    lastRowsKey = rowsKey;
+    lastTopLogId = rows[0].id;
   } catch (e) {
     if (e && e.name === "AbortError") return;
-    tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Ошибка подключения к серверу</td></tr>`;
+    if (!silent) {
+      tbody.innerHTML = `<tr><td colspan="6" class="td-empty">Ошибка подключения к серверу</td></tr>`;
+    }
   }
 }
 
-async function selectRow(tr, userId) {
+async function selectRow(tr, userId, logId) {
+  selectedLogId = logId ?? null;
   document.querySelectorAll("tbody tr").forEach(r => r.classList.remove("selected"));
   tr.classList.add("selected");
   const card = document.getElementById("user-card");
@@ -199,10 +223,68 @@ async function selectRow(tr, userId) {
   } catch {}
 }
 
+function scheduleLivePoll() {
+  clearTimeout(asTimer);
+  asTimer = null;
+  if (asRunning && !document.hidden) {
+    asTimer = setTimeout(() => checkAutoscan(), 1500);
+  }
+}
+
+function renderLiveBadge(s) {
+  const badge = document.getElementById("live-badge");
+  const dot = document.getElementById("live-dot");
+  const text = document.getElementById("live-text");
+  badge.hidden = !s.running;
+  if (!s.running) return;
+  const hasErr = !!s.error;
+  badge.className = "live-badge" + (hasErr ? " warn" : "");
+  dot.className = "autoscan-dot " + (hasErr ? "warn" : "on");
+  text.textContent = hasErr ? "Автономный режим · ошибка сканера" : "Автономный режим · автообновление";
+}
+
+async function checkAutoscan({ forceRefresh = false } = {}) {
+  if (asPolling) return;
+  asPolling = true;
+  try {
+    const { ok, status, data } = await api("/autoscan/status");
+    if (!ok) {
+      if (status === 401) location.href = "login.html";
+      return;
+    }
+    asRunning = !!data.running;
+    renderLiveBadge(data);
+    const count = (data.granted || 0) + (data.denied || 0);
+    if (forceRefresh || (asCount !== null && count !== asCount)) {
+      loadLogs({ silent: true });
+      loadStats();
+    }
+    asCount = count;
+  } finally {
+    asPolling = false;
+    scheduleLivePoll();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    checkAutoscan({ forceRefresh: asRunning });
+  } else {
+    clearTimeout(asTimer);
+    asTimer = null;
+  }
+});
+
+window.addEventListener("storage", e => {
+  if (e.key === "fp_autoscan_state") {
+    checkAutoscan({ forceRefresh: true });
+  }
+});
+
 let searchTimer;
 document.getElementById("search-input").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(loadLogs, 350);
+  searchTimer = setTimeout(() => loadLogs(), 350);
 });
 
 // Архив — персональные данные (ФИО, подразделения): только для админа и оператора
@@ -212,6 +294,7 @@ document.getElementById("search-input").addEventListener("input", () => {
   if (!u) return;
   loadStats();
   loadLogs();
+  checkAutoscan();
 })();
 </script>
 </body>

@@ -344,7 +344,7 @@ document.getElementById("btn-auth").onclick = async () => {
 };
 
 // --- Автономный режим сканера ---
-let asRunning = false, asTimer = null, asPolling = false;
+let asRunning = false, asTimer = null, asPolling = false, lastBroadcastKey = "";
 
 function scheduleAutoscanPoll() {
   clearTimeout(asTimer);
@@ -356,6 +356,14 @@ function scheduleAutoscanPoll() {
 
 function renderAutoscan(s) {
   asRunning = !!s.running;
+  const total = (s.granted || 0) + (s.denied || 0);
+  const bKey = `${asRunning ? 1 : 0}:${total}`;
+  if (bKey !== lastBroadcastKey) {
+    lastBroadcastKey = bKey;
+    try {
+      localStorage.setItem("fp_autoscan_state", JSON.stringify({ running: asRunning, total, ts: Date.now() }));
+    } catch {}
+  }
   const btn = document.getElementById("btn-autoscan");
   btn.textContent = asRunning ? "Остановить автономный режим" : "Запустить автономно сканер";
   btn.className = "btn btn-block " + (asRunning ? "btn-danger" : "btn-primary");
