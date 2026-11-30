@@ -176,7 +176,7 @@ async function loadLogs({ silent = false } = {}) {
         : `<span class="badge denied">Отказ</span>`;
       const isNew = silent && lastTopLogId !== null && row.id > lastTopLogId;
       const isSel = row.id === selectedLogId;
-      const cls = [isNew ? "row-new" : "", isSel ? "selected" : ""].filter(Boolean).join(" ");
+      const cls = [isNew ? (isGranted ? "row-new-granted" : "row-new-denied") : "", isSel ? "selected" : ""].filter(Boolean).join(" ");
       return `<tr${cls ? ` class="${cls}"` : ""} onclick="selectRow(this, ${row.user_id || "null"}, ${row.id})">
         <td>${row.fio ? esc(row.fio) : "<em style='color:#aaa'>Неизвестен</em>"}</td>
         <td>${esc(row.department || "—")}</td>
