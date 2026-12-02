@@ -15,3 +15,4 @@ test.bmp
 # Проприетарные DLL сканера (кладутся вручную в sdk\)
 sdk/*.dll
 .fp_autoscan
+*.pptx

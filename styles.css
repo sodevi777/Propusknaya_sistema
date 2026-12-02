@@ -1,3 +1,9 @@
+/*!
+ * Пропускная система университета
+ * Copyright (c) 2026 @sodevi777 — Все права защищены (All Rights Reserved).
+ * Несанкционированное копирование и распространение запрещены.
+ */
+
 /* Системные шрифты без блокирующей загрузки по сети */
 
 :root {
@@ -362,4 +368,23 @@ tbody tr.row-new-denied { animation: row-flash-denied 1.8s ease-out; }
 @keyframes row-flash-denied {
   0% { background: #fbd5d2; box-shadow: inset 0 0 12px rgba(192,57,43,.32); }
   100% { background: transparent; box-shadow: none; }
+}
+
+/* Визуальная подпись авторства */
+.author-watermark {
+  position: fixed;
+  right: 14px;
+  bottom: 10px;
+  z-index: 50;
+  pointer-events: none;
+  user-select: none;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .3px;
+  color: rgba(28, 31, 38, .48);
+  background: rgba(244, 245, 247, .78);
+  backdrop-filter: blur(4px);
+  border: 1px solid rgba(28, 31, 38, .08);
+  border-radius: 999px;
+  padding: 3px 10px;
 }

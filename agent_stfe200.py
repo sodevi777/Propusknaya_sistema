@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 @sodevi777 — Все права защищены (All Rights Reserved).
+# Проект: Пропускная система университета. Несанкционированное копирование и распространение запрещены.
 """Локальный Windows-агент сканера → Flask API."""
 from __future__ import annotations
 import argparse
